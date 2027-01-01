@@ -5,18 +5,49 @@ from __future__ import annotations
 
 import argparse
 import html as html_module
-import mimetypes
+import sqlite3
 import json
 import os
 import re
 import shutil
 import sys
-import time
 from pathlib import Path
-import uuid
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
+
+import notify_delivery as delivery
+from notify_blocks import (
+    compile_inline,
+    compile_markdown_blocks,
+    split_markdown_into_rich_blocks,
+    count_empty_blocks,
+)
+from notify_transport import (
+    AssetError,
+    Rejection,
+    build_json_request,
+    build_multipart_request,
+    call_telegram_json_method,
+    compute_upload_timeout,
+    prepare,
+    read_text,
+    redact,
+    send_message,
+)
+
+# Kept available for existing library consumers as well as the command line.
+__all__ = [
+    "compile_inline",
+    "compile_markdown_blocks",
+    "split_markdown_into_rich_blocks",
+    "count_empty_blocks",
+    "main",
+    "build_json_request",
+    "build_multipart_request",
+    "send_message",
+    "compute_upload_timeout",
+]
 
 
 DEFAULT_PROXY_URL = "http://127.0.0.1:10809"
@@ -58,9 +89,6 @@ class NotifyArgumentParser(argparse.ArgumentParser):
         return parsed
 
 
-RETRYABLE_HTTP_STATUS_CODES = {429, 500, 502, 503, 504}
-
-
 def get_default_config_path() -> Path:
     config_dir = os.environ.get("NOTIFY_INSTALL_CONFIG_DIR")
     if config_dir:
@@ -74,7 +102,10 @@ def load_local_config(config_path: Path | None = None) -> dict[str, object]:
     if not config_path.exists():
         return {}
     try:
-        return json.loads(config_path.read_text(encoding="utf-8"))
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(config, dict):
+            raise NotifyError("Config must be a JSON object.")
+        return config
     except OSError as exc:
         raise NotifyError(f"unable to read local config: {exc}") from exc
     except json.JSONDecodeError as exc:
@@ -90,13 +121,11 @@ def resolve_runtime_settings(config_path: Path | None = None) -> tuple[str, str,
 
     if not token:
         raise NotifyError(
-            "telegram bot token is not configured; set TELEGRAM_BOT_TOKEN or "
-            f"{effective_config_path}"
+            f"telegram bot token is not configured; set TELEGRAM_BOT_TOKEN or {effective_config_path}"
         )
     if not chat_id:
         raise NotifyError(
-            "telegram chat id is not configured; set TELEGRAM_CHAT_ID or "
-            f"{effective_config_path}"
+            f"telegram chat id is not configured; set TELEGRAM_CHAT_ID or {effective_config_path}"
         )
     return token, chat_id, proxy_url
 
@@ -112,7 +141,7 @@ def build_parser() -> argparse.ArgumentParser:
     Rich Markdown via sendRichMessage. Write normal Markdown, no escaping
     needed. Telegram natively renders tables, math formulas, headings,
     nested lists, block quotes, and collapsible details blocks.
-    Message limit is about 16000 characters per message.
+    The compatibility CLI chunks at 16000 characters. Use --schema for reports.
     If the Bot API server does not support Rich Messages yet, the message
     is automatically re-sent as plain text.
 
@@ -134,11 +163,17 @@ def build_parser() -> argparse.ArgumentParser:
     escaping special characters like: _ * [ ] ( ) ~ ` > # + - = | { } . !
     Prefer the default rich Markdown mode instead.
 
+Setup and agent reports:
+  notify --pair                         # operator only, once per trusted profile
+  notify --validate --json @report.json # offline preview
+  notify --json -                       # read one JSON operation from stdin
+  notify --describe sendVideo
+
 Input modes:
   notify "hello world"
   notify --html "<b>Deploy done</b>"
   notify --json '{"message":"hello from agent","title":"Deploy"}'
-  notify --json '{"tags":["nightly"],"event":{"type":"deploy","status":"success"}}'
+  notify --json '{"message":"Done","tags":["nightly"],"event":{"type":"deploy","status":"success"}}'
   cat payload.json | notify --json -
   printf 'line1\\nline2\\n' | notify -
   notify --message-file summary.txt
@@ -195,7 +230,9 @@ Local config:
         action="store_true",
         help="send message as plain text without any formatting",
     )
-    group.add_argument("--html", action="store_true", help="send message with legacy Telegram HTML formatting")
+    group.add_argument(
+        "--html", action="store_true", help="send message with legacy Telegram HTML formatting"
+    )
     group.add_argument(
         "--markdownv2",
         action="store_true",
@@ -217,7 +254,9 @@ Local config:
         action=MediaItemAction,
         help="send a Telegram-hosted document by file_id",
     )
-    parser.add_argument("--attach", metavar="SOURCE", action=MediaItemAction, help="auto-detect photo vs file")
+    parser.add_argument(
+        "--attach", metavar="SOURCE", action=MediaItemAction, help="auto-detect photo vs file"
+    )
     parser.add_argument("--album", action="store_true", help="send multiple photos as one Telegram album")
     parser.add_argument(
         "--disable-web-preview",
@@ -234,12 +273,27 @@ Local config:
     parser.add_argument("--link", action="append", default=[], help="link to include")
     parser.add_argument("--fallback-link", help="link to send if media upload cannot be delivered")
     parser.add_argument("--quote", metavar="SOURCE", help="quote text from a local file")
-    parser.add_argument("--json", metavar="SOURCE", help="read full notification spec from JSON, '-' for stdin, '@path' for file")
+    parser.add_argument(
+        "--json",
+        metavar="SOURCE",
+        help="read full notification spec from JSON, '-' for stdin, '@path' for file",
+    )
     parser.add_argument("--json-output", action="store_true", help="print machine-readable JSON result")
-    parser.add_argument("--doctor", action="store_true", help="run self-checks for config, proxy, Telegram API, and installed skills")
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="run self-checks for config, proxy, Telegram API, and installed skills",
+    )
     parser.add_argument("--dry-run", action="store_true", help="print the request without sending")
-    parser.add_argument("--retries", type=int, default=DEFAULT_RETRY_COUNT, help="retry count for temporary network/API failures")
-    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="request timeout in seconds")
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=DEFAULT_RETRY_COUNT,
+        help="retry count for confirmed short 429 delays only",
+    )
+    parser.add_argument(
+        "--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS, help="request timeout in seconds"
+    )
     parser.add_argument(
         "--upload-timeout",
         type=int,
@@ -255,12 +309,24 @@ Local config:
         nargs="*",
         help='message text; pass "-" to read the full message from stdin',
     )
+    parser.allow_abbrev = False
+    parser.add_argument(
+        "--describe", metavar="METHOD", help="Show only one Telegram method and its required fields."
+    )
+    for flag, help_text in (
+        ("pair", "Verify and pin the configured private developer chat (no message sent)."),
+        ("capabilities", "List typed Bot API operations and restrictions as JSON."),
+        ("schema", "Print the version 2 agent report JSON Schema."),
+        ("validate", "Validate and preview offline, without sending."),
+        ("poll-actions", "Consume callbacks once on a dedicated bot; never executes them."),
+    ):
+        parser.add_argument("--" + flag, action="store_true", help=help_text)
     return parser
 
 
 def read_text_file(path: str, label: str) -> str:
     try:
-        return Path(path).read_text(encoding="utf-8")
+        return read_text(path)
     except OSError as exc:
         raise NotifyError(f"unable to read {label}: {exc}") from exc
 
@@ -273,11 +339,12 @@ def load_json_input(source: str, stdin) -> dict[str, object]:
     else:
         raw = source
     try:
-        payload = json.loads(raw)
+        payload = json.loads(raw, object_pairs_hook=unique_fields, parse_constant=reject_constant)
     except json.JSONDecodeError as exc:
         raise NotifyError(f"json input is not valid JSON: {exc}") from exc
     if not isinstance(payload, dict):
         raise NotifyError("json input must be a JSON object")
+    json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
     return payload
 
 
@@ -286,8 +353,8 @@ def normalize_string_list(value: object, field_name: str) -> list[str]:
         return []
     if isinstance(value, str):
         return [value]
-    if isinstance(value, list):
-        return [str(item) for item in value]
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        return list(value)
     raise NotifyError(f"json input field '{field_name}' must be a string or list")
 
 
@@ -321,9 +388,7 @@ def normalize_parse_mode(value: object) -> str:
         return "html"
     if normalized == "markdownv2":
         return "markdownv2"
-    raise NotifyError(
-        "json input field 'parse_mode' must be one of markdown, html, markdownv2, plain, none"
-    )
+    raise NotifyError("json input field 'parse_mode' must be one of markdown, html, markdownv2, plain, none")
 
 
 def resolve_mode(args: argparse.Namespace) -> str:
@@ -375,7 +440,41 @@ def normalize_meta_payload(value: object) -> dict[str, object] | None:
 
 
 def apply_json_input(args: argparse.Namespace, payload: dict[str, object]) -> argparse.Namespace:
-    if "message" in payload and "message_parts" not in payload:
+    strings = {
+        "message",
+        "title",
+        "quote",
+        "caption",
+        "fallback_link",
+        "photo",
+        "photo_id",
+        "file",
+        "file_id",
+        "attach",
+    }
+    check_keys(
+        payload,
+        strings
+        | {
+            "tag",
+            "tags",
+            "link",
+            "links",
+            "event",
+            "meta",
+            "silent",
+            "disable_web_preview",
+            "album",
+            "parse_mode",
+            "media",
+        },
+    )
+    if "media" in payload and set(payload) & {"photo", "photo_id", "file", "file_id", "attach"}:
+        raise NotifyError("Use media or individual attachment fields, not both.")
+    for key in strings & payload.keys():
+        if not isinstance(payload[key], str):
+            raise NotifyError(f"{key} must be a string.")
+    if "message" in payload:
         message = payload["message"]
         args.message_parts = [message] if isinstance(message, str) else []
     if "title" in payload and isinstance(payload["title"], str):
@@ -401,9 +500,7 @@ def apply_json_input(args: argparse.Namespace, payload: dict[str, object]) -> ar
     if "silent" in payload:
         args.silent = normalize_boolean(payload["silent"], "silent")
     if "disable_web_preview" in payload:
-        args.disable_web_preview = normalize_boolean(
-            payload["disable_web_preview"], "disable_web_preview"
-        )
+        args.disable_web_preview = normalize_boolean(payload["disable_web_preview"], "disable_web_preview")
     if "album" in payload:
         args.album = normalize_boolean(payload["album"], "album")
     if "parse_mode" in payload:
@@ -420,6 +517,7 @@ def apply_json_input(args: argparse.Namespace, payload: dict[str, object]) -> ar
         for item in media:
             if not isinstance(item, dict):
                 raise NotifyError("json input field 'media' entries must be objects")
+            check_keys(item, {"type", "source"})
             media_type = item.get("type")
             source = item.get("source")
             if not isinstance(source, str) or not isinstance(media_type, str):
@@ -448,7 +546,7 @@ def apply_json_input(args: argparse.Namespace, payload: dict[str, object]) -> ar
 
 
 def validate_json_input_compatibility(args: argparse.Namespace) -> None:
-    if not args.json:
+    if args.json is None:
         return
     if args.message_parts:
         raise NotifyError("--json cannot be combined with inline message text")
@@ -704,7 +802,8 @@ def format_quote_block(text: str, mode: str = "plain") -> str:
     if mode in {"MarkdownV2", "markdownv2"}:
         return "\n".join(f"> {escape_markdown_v2(line)}" if line else ">" for line in text.splitlines())
     if mode == "markdown":
-        return f"```\n{text}\n```"
+        fence = "`" * max(3, 1 + max(map(len, re.findall(r"`+", text)), default=0))
+        return f"{fence}\n{text}\n{fence}"
     return "\n".join(f"> {line}" if line else ">" for line in text.splitlines())
 
 
@@ -774,371 +873,6 @@ def ensure_local_media_size(source: str, media_kind: str, stat_fn=os.stat) -> No
         raise NotifyError(f"{media_kind} upload exceeds {limit_mb} MB limit")
 
 
-# ---------------------------------------------------------------------------
-# Illustrated articles: Markdown with images placed WHERE THEY BELONG
-# ---------------------------------------------------------------------------
-#
-# `sendRichMessage` renders a list of typed blocks, not one Markdown string, and
-# that is what makes an image mid-article possible. The block schema is not in
-# the public reference at the time of writing; it was read back off the live API,
-# which echoes the stored blocks in its response. Sending `{"markdown": "..."}`
-# and reading the echo makes Telegram document its own format:
-#
-#     {"type": "heading",    "text": <inline>, "size": 1..6}
-#     {"type": "paragraph",  "text": <inline>}
-#     {"type": "blockquote", "blocks": [...]}
-#     {"type": "pre",        "text": "...", "language": "python"}
-#     {"type": "divider"}
-#     {"type": "list",  "items": [{"label": "•", "blocks": [...]}]}
-#            ordered items additionally carry {"type": "1", "value": n}
-#     {"type": "table", "cells": [[{"text": ..., "is_header": true,
-#                                   "align": "center", "valign": "middle"}]],
-#                       "is_bordered": true, "is_striped": true}
-#     {"type": "photo", "photo": {"type": "photo", "media": "attach://k0"},
-#                       "caption": {"text": <inline>}}
-#     {"type": "collage", "blocks": [<photo>, <photo>]}
-#
-# <inline> is either a bare string or a list mixing strings with entity objects:
-#     {"type": "bold"|"italic"|"code"|"strikethrough", "text": "..."}
-#     {"type": "url", "text": "...", "url": "https://..."}
-#
-# There is NO block that accepts Markdown. A `text` string is rendered verbatim,
-# so `**bold**` reaches the reader as four literal asterisks, and an unknown key
-# such as `content` is dropped in silence — a block whose text lands under one
-# is delivered EMPTY, with `ok: true` and no warning. That is why the Markdown
-# below is compiled into typed blocks here rather than handed over as a string.
-#
-# Local files ride along as multipart parts named by the `attach://` key. So an
-# author writes ordinary Markdown — `![caption](chart.png)` — and gets the image
-# in the right place instead of bolted on at the end. Consecutive images with no
-# prose between them become one collage, which is what a reader expects from a
-# row of related charts.
-
-IMAGE_LINE = re.compile(r'^\s*!\[(?P<alt>[^\]]*)\]\((?P<src>[^)\s]+)(?:\s+"[^"]*")?\)\s*$')
-HEADING_LINE = re.compile(r'^(?P<hashes>#{1,6})\s+(?P<text>.*?)\s*#*\s*$')
-BULLET_LINE = re.compile(r'^\s*[-*+]\s+(?P<text>.*)$')
-ORDERED_LINE = re.compile(r'^\s*(?P<n>\d+)[.)]\s+(?P<text>.*)$')
-QUOTE_LINE = re.compile(r'^\s*>\s?(?P<text>.*)$')
-DIVIDER_LINE = re.compile(r'^\s*(?:-{3,}|\*{3,}|_{3,})\s*$')
-FENCE_LINE = re.compile(r'^\s*(?:```|~~~)\s*(?P<lang>[\w+-]*)\s*$')
-TABLE_ROW = re.compile(r'^\s*\|.*\|\s*$')
-TABLE_RULE = re.compile(r'^\s*\|(?:\s*:?-{2,}:?\s*\|)+\s*$')
-
-# Inline runs, longest delimiter first so `**` never matches as two `*`.
-INLINE_TOKEN = re.compile(
-    r'(?P<code>`+)(?P<code_text>.+?)(?P=code)'
-    r'|(?P<bold>\*\*|__)(?P<bold_text>.+?)(?P=bold)'
-    r'|(?P<strike>~~)(?P<strike_text>.+?)(?P=strike)'
-    r'|(?<![\w*])(?P<ital>[*_])(?P<ital_text>[^\s].*?)(?P=ital)(?![\w*])'
-    r'|\[(?P<link_text>[^\]]*)\]\((?P<link_url>[^)\s]+)(?:\s+"[^"]*")?\)',
-    re.DOTALL)
-
-
-# Telegram auto-links a bare token whose last label is a registered TLD -- it
-# links `файл.py`, because `.py` is Paraguay, but leaves `3.10.8` and
-# `some.thing` alone. Shipping the full IANA list to reproduce that exactly is
-# not worth it, so this covers schemes, `www.`, and the common TLDs; anything
-# rarer should be written as an explicit [text](url) link.
-BARE_URL = re.compile(
-    r'(?<![\w@/.])('
-    r'(?:https?://|www\.)[^\s<>()\[\]]+'
-    r'|[\w-]+(?:\.[\w-]+)*\.(?:com|org|net|ru|io|dev|ai|app|co|edu|gov|info|me'
-    r'|xyz|tech|site|online|cloud|sh|so|to|tv|us|uk|de|fr|nl|eu|com\.ru)'
-    r'(?:/[^\s<>()\[\]]*)?'
-    r')(?<![.,;:!?])', re.IGNORECASE)
-
-
-def _autolink(chunk: str) -> list[object]:
-    """Plain prose -> that prose with bare URLs promoted to url entities."""
-    out: list[object] = []
-    pos = 0
-    for m in BARE_URL.finditer(chunk):
-        if m.start() > pos:
-            out.append(chunk[pos:m.start()])
-        out.append({"type": "url", "text": m.group(1), "url": m.group(1)})
-        pos = m.end()
-    if pos < len(chunk):
-        out.append(chunk[pos:])
-    return out
-
-
-def compile_inline(text: str) -> object:
-    """Markdown inline runs -> Telegram's `text` value.
-
-    Telegram stores unstyled prose as a bare string and a lone run as the entity
-    object itself, reserving the list form for genuinely mixed content. This
-    mirrors that, so output is identical to what its own Markdown parser writes.
-    """
-    parts: list[object] = []
-    pos = 0
-    for m in INLINE_TOKEN.finditer(text):
-        if m.start() > pos:
-            parts.extend(_autolink(text[pos:m.start()]))
-        if m.group("code") is not None:
-            parts.append({"type": "code", "text": m.group("code_text")})
-        elif m.group("bold") is not None:
-            parts.append({"type": "bold", "text": m.group("bold_text")})
-        elif m.group("strike") is not None:
-            parts.append({"type": "strikethrough", "text": m.group("strike_text")})
-        elif m.group("ital") is not None:
-            parts.append({"type": "italic", "text": m.group("ital_text")})
-        else:
-            parts.append({"type": "url", "text": m.group("link_text"),
-                          "url": m.group("link_url")})
-        pos = m.end()
-    if pos < len(text):
-        parts.extend(_autolink(text[pos:]))
-    if not parts:
-        return ""
-    if len(parts) == 1:
-        return parts[0]
-    return parts
-
-
-def _nested_inline(parts: list[object]) -> object:
-    """Bold inside a run is not recursed into; entity text stays flat."""
-    return parts[0] if len(parts) == 1 and isinstance(parts[0], str) else parts
-
-
-def compile_markdown_blocks(text: str) -> list[dict[str, object]]:
-    """Markdown -> Telegram rich blocks, matching what its own parser produces."""
-    lines = text.splitlines()
-    blocks: list[dict[str, object]] = []
-    para: list[str] = []
-    i = 0
-
-    def flush_para() -> None:
-        body = " ".join(s.strip() for s in para if s.strip())
-        para.clear()
-        if body:
-            blocks.append({"type": "paragraph", "text": compile_inline(body)})
-
-    def list_item(raw: str) -> list[dict[str, object]]:
-        return [{"type": "paragraph", "text": compile_inline(raw.strip())}]
-
-    while i < len(lines):
-        line = lines[i]
-
-        if not line.strip():
-            flush_para()
-            i += 1
-            continue
-
-        fence = FENCE_LINE.match(line)
-        if fence:
-            flush_para()
-            body: list[str] = []
-            i += 1
-            while i < len(lines) and not FENCE_LINE.match(lines[i]):
-                body.append(lines[i])
-                i += 1
-            i += 1
-            block: dict[str, object] = {"type": "pre", "text": "\n".join(body).strip("\n")}
-            if fence.group("lang"):
-                block["language"] = fence.group("lang")
-            blocks.append(block)
-            continue
-
-        if DIVIDER_LINE.match(line):
-            flush_para()
-            blocks.append({"type": "divider"})
-            i += 1
-            continue
-
-        heading = HEADING_LINE.match(line)
-        if heading:
-            flush_para()
-            blocks.append({"type": "heading",
-                           "text": compile_inline(heading.group("text")),
-                           "size": len(heading.group("hashes"))})
-            i += 1
-            continue
-
-        if TABLE_ROW.match(line):
-            flush_para()
-            rows: list[str] = []
-            while i < len(lines) and TABLE_ROW.match(lines[i]):
-                rows.append(lines[i])
-                i += 1
-            blocks.append(_compile_table(rows))
-            continue
-
-        if QUOTE_LINE.match(line):
-            flush_para()
-            quoted: list[str] = []
-            while i < len(lines) and (QUOTE_LINE.match(lines[i]) or
-                                      (quoted and lines[i].strip())):
-                hit = QUOTE_LINE.match(lines[i])
-                quoted.append(hit.group("text") if hit else lines[i])
-                i += 1
-            blocks.append({"type": "blockquote",
-                           "blocks": compile_markdown_blocks("\n".join(quoted))})
-            continue
-
-        if BULLET_LINE.match(line) or ORDERED_LINE.match(line):
-            flush_para()
-            items: list[dict[str, object]] = []
-            while i < len(lines):
-                bullet = BULLET_LINE.match(lines[i])
-                ordered = ORDERED_LINE.match(lines[i])
-                if bullet:
-                    items.append({"label": "•",
-                                  "blocks": list_item(bullet.group("text"))})
-                elif ordered:
-                    n = int(ordered.group("n"))
-                    items.append({"label": f"{n}.",
-                                  "blocks": list_item(ordered.group("text")),
-                                  "type": "1", "value": n})
-                else:
-                    break
-                i += 1
-            blocks.append({"type": "list", "items": items})
-            continue
-
-        para.append(line)
-        i += 1
-
-    flush_para()
-    return blocks
-
-
-def _compile_table(rows: list[str]) -> dict[str, object]:
-    def cells_of(row: str) -> list[str]:
-        return [c.strip() for c in row.strip().strip("|").split("|")]
-
-    body = [r for r in rows if not TABLE_RULE.match(r)]
-    has_header = len(body) < len(rows)
-    cells: list[list[dict[str, object]]] = []
-    for index, row in enumerate(body):
-        header = has_header and index == 0
-        cells.append([{"text": compile_inline(value),
-                       **({"is_header": True} if header else {}),
-                       "align": "center" if header else "left",
-                       "valign": "middle"}
-                      for value in cells_of(row)])
-    return {"type": "table", "cells": cells,
-            "is_bordered": True, "is_striped": True}
-
-
-def _is_remote(src: str) -> bool:
-    return src.startswith(("http://", "https://"))
-
-
-def split_markdown_into_rich_blocks(
-    text: str,
-) -> tuple[list[dict[str, object]], dict[str, Path]]:
-    """Markdown -> (rich blocks, files to upload keyed by their attach name).
-
-    Image lines become photo blocks in place; a run of them with no prose between
-    becomes one collage. Everything else stays Markdown and keeps Telegram's
-    native rendering of tables, headings and lists.
-    """
-    blocks: list[dict[str, object]] = []
-    uploads: dict[str, Path] = {}
-    prose: list[str] = []
-    pending: list[tuple[str, str]] = []
-
-    def flush_prose() -> None:
-        body = "\n".join(prose).strip()
-        prose.clear()
-        if body:
-            blocks.extend(compile_markdown_blocks(body))
-
-    def media_for(src: str) -> dict[str, str]:
-        if _is_remote(src):
-            return {"type": "photo", "media": src}
-        path = Path(src).expanduser()
-        if not path.is_file():
-            raise FileNotFoundError(f"image not found: {src}")
-        key = f"img{len(uploads)}"
-        uploads[key] = path
-        return {"type": "photo", "media": f"attach://{key}"}
-
-    def flush_images() -> None:
-        if not pending:
-            return
-        if len(pending) == 1:
-            alt, src = pending[0]
-            photo: dict[str, object] = {"type": "photo", "photo": media_for(src)}
-            if alt.strip():
-                photo["caption"] = {"text": compile_inline(alt.strip())}
-            blocks.append(photo)
-        else:
-            # A collage is a CONTAINER of photo blocks, not a list of media --
-            # `photos` parses and then renders nothing, which the API reports
-            # only as RICH_MESSAGE_EMPTY.
-            blocks.append({"type": "collage",
-                           "blocks": [{"type": "photo", "photo": media_for(src)}
-                                      for _alt, src in pending]})
-        pending.clear()
-
-    for line in text.splitlines():
-        hit = IMAGE_LINE.match(line)
-        if hit:
-            flush_prose()
-            pending.append((hit.group("alt"), hit.group("src")))
-            continue
-        if pending and line.strip():
-            flush_images()
-        if not pending:
-            prose.append(line)
-    flush_images()
-    flush_prose()
-    return blocks, uploads
-
-
-def count_empty_blocks(blocks: object) -> int:
-    """Blocks Telegram stored with no text at all, counted recursively.
-
-    A photo or divider carries no text by nature and is never counted; a
-    paragraph, heading or table cell that came back blank means its content was
-    silently discarded on the way in.
-    """
-    if not isinstance(blocks, list):
-        return 0
-    empty = 0
-    for block in blocks:
-        if not isinstance(block, dict):
-            continue
-        kind = block.get("type")
-        if kind in {"photo", "divider", "collage", "video", "animation"}:
-            empty += count_empty_blocks(block.get("blocks"))
-            continue
-        if kind in {"blockquote", "list"}:
-            empty += count_empty_blocks(block.get("blocks"))
-            for item in block.get("items") or []:
-                if isinstance(item, dict):
-                    empty += count_empty_blocks(item.get("blocks"))
-            continue
-        if kind == "table":
-            cells = [c for row in block.get("cells") or [] for c in row]
-            if cells and all(not (c or {}).get("text") for c in cells):
-                empty += 1
-            continue
-        if not block.get("text"):
-            empty += 1
-    return empty
-
-
-def markdown_has_images(text: str) -> bool:
-    return any(IMAGE_LINE.match(line) for line in text.splitlines())
-
-
-def build_rich_article_request(
-    token: str, chat_id: str, args: argparse.Namespace, text: str
-) -> tuple[str, dict[str, str], dict[str, Path]]:
-    """A multipart sendRichMessage carrying the article and its images."""
-    blocks, uploads = split_markdown_into_rich_blocks(text)
-    rich: dict[str, object] = {"blocks": blocks}
-    fields: dict[str, str] = {"chat_id": chat_id,
-                              "rich_message": json.dumps(rich, ensure_ascii=False)}
-    if getattr(args, "silent", False):
-        fields["disable_notification"] = "true"
-    if getattr(args, "disable_web_preview", False):
-        fields["link_preview_options"] = json.dumps({"is_disabled": True})
-    return "sendRichMessage", fields, uploads
-
-
 def build_payload(
     chat_id: str,
     args: argparse.Namespace,
@@ -1155,7 +889,7 @@ def build_payload(
             payload["parse_mode"] = "HTML"
         elif mode == "markdownv2":
             payload["parse_mode"] = "MarkdownV2"
-    if args.disable_web_preview:
+    if args.disable_web_preview and mode != "markdown":
         payload["link_preview_options"] = {"is_disabled": True}
     if args.silent:
         payload["disable_notification"] = True
@@ -1166,59 +900,16 @@ def text_send_method_for_mode(mode: str) -> str:
     return "sendRichMessage" if mode == "markdown" else "sendMessage"
 
 
-def is_rich_unsupported_error(exc: Exception) -> bool:
-    if isinstance(exc, urllib.error.HTTPError):
-        return exc.code == 404
-    if isinstance(exc, NotifyError):
-        description = str(exc).lower()
-        return "method not found" in description or "unknown method" in description
-    return False
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def build_http_opener(proxy_url: str):
     if not proxy_url or proxy_url.strip().lower() in {"none", "direct"}:
-        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     proxy_handler = urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
-    return urllib.request.build_opener(proxy_handler)
-
-
-def build_json_request(token: str, method: str, payload: dict[str, object]) -> urllib.request.Request:
-    return urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/{method}",
-        data=json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-
-
-def parse_telegram_response(raw_body: bytes) -> dict[str, object]:
-    try:
-        body = json.loads(raw_body.decode("utf-8"))
-    except json.JSONDecodeError as exc:
-        raise NotifyError(f"Telegram API returned invalid JSON: {raw_body!r}") from exc
-
-    if not body.get("ok"):
-        description = body.get("description", "unknown Telegram API error")
-        raise NotifyError(f"Telegram API error: {description}")
-    return body
-
-
-def call_telegram_json_method(
-    token: str,
-    method: str,
-    payload: dict[str, object],
-    opener,
-    timeout: int = DEFAULT_TIMEOUT_SECONDS,
-    retries: int = DEFAULT_RETRY_COUNT,
-):
-    request = build_json_request(token, method, payload)
-    with open_with_retry(opener, request, timeout=timeout, retries=retries) as response:
-        raw_body = response.read()
-    return parse_telegram_response(raw_body)
-
-
-def is_retryable_http_error(exc: urllib.error.HTTPError) -> bool:
-    return exc.code in RETRYABLE_HTTP_STATUS_CODES
+    return urllib.request.build_opener(proxy_handler, NoRedirect())
 
 
 def compute_retry_delay(exc: Exception, attempt_index: int) -> float:
@@ -1228,176 +919,10 @@ def compute_retry_delay(exc: Exception, attempt_index: int) -> float:
             retry_after = exc.headers.get("Retry-After")
         if retry_after:
             try:
-                return max(0.0, min(float(retry_after), 30.0))
+                return max(0.0, float(retry_after))
             except ValueError:
                 pass
     return min(0.25 * (2**attempt_index), 2.0)
-
-
-def open_with_retry(opener, request, timeout: int, retries: int):
-    attempts_remaining = max(0, retries)
-    attempt_index = 0
-    while True:
-        try:
-            return opener.open(request, timeout=timeout)
-        except urllib.error.HTTPError as exc:
-            if attempts_remaining <= 0 or not is_retryable_http_error(exc):
-                raise
-            time.sleep(compute_retry_delay(exc, attempt_index))
-            attempts_remaining -= 1
-            attempt_index += 1
-        except urllib.error.URLError as exc:
-            if attempts_remaining <= 0:
-                raise
-            time.sleep(compute_retry_delay(exc, attempt_index))
-            attempts_remaining -= 1
-            attempt_index += 1
-
-
-def normalize_multipart_field_value(value: object) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    return str(value)
-
-
-def build_multipart_request(
-    token: str,
-    method: str,
-    fields: dict[str, object],
-    files: dict[str, object],
-) -> urllib.request.Request:
-    boundary = f"----notifycli{uuid.uuid4().hex}"
-    body = bytearray()
-
-    def append_line(line: str = "") -> None:
-        body.extend(line.encode("utf-8"))
-        body.extend(b"\r\n")
-
-    for name, value in fields.items():
-        append_line(f"--{boundary}")
-        append_line(f'Content-Disposition: form-data; name="{name}"')
-        append_line()
-        append_line(normalize_multipart_field_value(value))
-
-    for name, source in files.items():
-        if isinstance(source, tuple):
-            filename, file_bytes, content_type = source
-            content = bytes(file_bytes)
-        else:
-            path = Path(source)
-            filename = path.name
-            content = path.read_bytes()
-            content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
-
-        append_line(f"--{boundary}")
-        append_line(f'Content-Disposition: form-data; name="{name}"; filename="{filename}"')
-        append_line(f"Content-Type: {content_type}")
-        append_line()
-        body.extend(content)
-        body.extend(b"\r\n")
-
-    append_line(f"--{boundary}--")
-
-    return urllib.request.Request(
-        f"https://api.telegram.org/bot{token}/{method}",
-        data=bytes(body),
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-        method="POST",
-    )
-
-
-def send_message(
-    token: str,
-    payload: dict[str, object],
-    opener,
-    timeout: int = DEFAULT_TIMEOUT_SECONDS,
-    retries: int = DEFAULT_RETRY_COUNT,
-):
-    return call_telegram_json_method(
-        token,
-        "sendMessage",
-        payload,
-        opener,
-        timeout=timeout,
-        retries=retries,
-    )
-
-
-def send_text_body(
-    token: str,
-    chat_id: str,
-    args: argparse.Namespace,
-    mode: str,
-    text: str,
-    opener,
-    timeout: int = DEFAULT_TIMEOUT_SECONDS,
-    retries: int = DEFAULT_RETRY_COUNT,
-) -> dict[str, object]:
-    """Send text in mode-sized chunks; degrade rich mode to plain when unsupported."""
-    # An article that places its own images is sent as one rich message of typed
-    # blocks rather than a Markdown string, so the pictures land where the author
-    # put them instead of trailing the text. Chunking is skipped deliberately:
-    # splitting would separate an image from the paragraph it illustrates.
-    if mode == "markdown" and markdown_has_images(text):
-        method, fields, uploads = build_rich_article_request(token, chat_id, args, text)
-        request = build_multipart_request(token, method, fields,
-                                          {k: v for k, v in uploads.items()})
-        with opener.open(request, timeout=max(timeout, 120)) as response:
-            payload = json.load(response)
-        if not payload.get("ok"):
-            raise NotifyError(str(payload.get("description") or "sendRichMessage failed"))
-        sent = json.loads(fields["rich_message"])["blocks"]
-        stored = ((payload.get("result") or {}).get("rich_message") or {}).get("blocks")
-        empty = count_empty_blocks(stored) if stored is not None else 0
-        if empty:
-            # Telegram drops keys it does not recognise WITHOUT complaining, so a
-            # block whose text landed under the wrong one is delivered blank
-            # behind an `ok: true`. Reading the echo is the only way to catch it.
-            raise NotifyError(
-                f"Telegram stored {empty} of {len(sent)} blocks empty — the message "
-                f"was delivered without its text. This means a block key was not "
-                f"accepted; compare the echoed blocks against the schema.")
-        return {"method": method, "chunks_sent": 1, "degraded_to_plain": False,
-                "blocks": len(sent), "blocks_stored": len(stored or []),
-                "images": len(uploads),
-                "message_id": (payload.get("result") or {}).get("message_id")}
-
-    chunks = chunk_text_message(text, max_length=message_limit_for_mode(mode))
-    method = text_send_method_for_mode(mode)
-    chunks_sent = 0
-    degraded = False
-    for chunk in chunks:
-        try:
-            call_telegram_json_method(
-                token,
-                method,
-                build_payload(chat_id, args, chunk, mode),
-                opener,
-                timeout=timeout,
-                retries=retries,
-            )
-        except (NotifyError, urllib.error.HTTPError) as exc:
-            if mode != "markdown" or chunks_sent > 0 or not is_rich_unsupported_error(exc):
-                raise
-            degraded = True
-            break
-        chunks_sent += 1
-
-    if degraded:
-        method = "sendMessage"
-        chunks_sent = 0
-        for chunk in chunk_text_message(text, max_length=TELEGRAM_MESSAGE_LIMIT):
-            call_telegram_json_method(
-                token,
-                method,
-                build_payload(chat_id, args, chunk, "plain"),
-                opener,
-                timeout=timeout,
-                retries=retries,
-            )
-            chunks_sent += 1
-
-    return {"method": method, "chunks_sent": chunks_sent, "degraded_to_plain": degraded}
 
 
 def emit_result(stdout, as_json: bool, payload: dict[str, object]) -> None:
@@ -1432,150 +957,6 @@ def build_media_payload(
     if args.silent:
         payload["disable_notification"] = True
     return payload
-
-
-def local_media_size(source: str, path_exists, stat_fn) -> int:
-    normalized = normalize_media_source(source)
-    parsed = urlparse(normalized)
-    if parsed.scheme in {"http", "https"} or not path_exists(normalized):
-        return 0
-    try:
-        return stat_fn(normalized).st_size
-    except OSError:
-        return 0
-
-
-def build_media_requests_preview(
-    args: argparse.Namespace,
-    mode: str,
-    media_inputs: list[dict[str, str]],
-    primary_caption: str | None,
-    followup_text: str,
-) -> list[dict[str, object]]:
-    requests: list[dict[str, object]] = []
-    if args.album:
-        media = []
-        for index, item in enumerate(media_inputs):
-            entry: dict[str, object] = {"type": "photo", "media": normalize_media_source(item["source"])}
-            if index == 0 and primary_caption:
-                entry["caption"] = primary_caption
-            media.append(entry)
-        requests.append(
-            {"method": "sendMediaGroup", "payload": {"chat_id": "<chat_id>", "media": media}}
-        )
-    else:
-        for index, item in enumerate(media_inputs):
-            media_kind = item["media_kind"]
-            payload = build_media_payload(
-                "<chat_id>", args, primary_caption if index == 0 else None, mode
-            )
-            payload["photo" if media_kind == "photo" else "document"] = normalize_media_source(item["source"])
-            requests.append(
-                {
-                    "method": "sendPhoto" if media_kind == "photo" else "sendDocument",
-                    "payload": payload,
-                }
-            )
-    if followup_text:
-        for chunk in chunk_text_message(followup_text, max_length=message_limit_for_mode(mode)):
-            requests.append(
-                {
-                    "method": text_send_method_for_mode(mode),
-                    "payload": build_payload("<chat_id>", args, chunk, mode),
-                }
-            )
-    return requests
-
-
-def compute_upload_timeout(args: argparse.Namespace, size_bytes: int) -> int:
-    if getattr(args, "upload_timeout", None):
-        return args.upload_timeout
-    # assume at least ~64 KiB/s through the proxy plus base timeout headroom
-    return max(args.timeout, 30 + size_bytes // (64 * 1024))
-
-
-def send_media(
-    token: str,
-    method: str,
-    source_field: str,
-    source: str,
-    payload: dict[str, object],
-    opener,
-    timeout: int = DEFAULT_TIMEOUT_SECONDS,
-    retries: int = DEFAULT_RETRY_COUNT,
-    path_exists=None,
-):
-    path_exists = Path.exists if path_exists is None else path_exists
-    source = normalize_media_source(source)
-    parsed = urlparse(source)
-    is_remote = parsed.scheme in {"http", "https"}
-    is_local_path = not is_remote and path_exists(Path(source))
-
-    if is_local_path:
-        request = build_multipart_request(token, method, payload, {source_field: source})
-    else:
-        request_payload = dict(payload)
-        request_payload[source_field] = source
-        request = build_json_request(token, method, request_payload)
-
-    with open_with_retry(opener, request, timeout=timeout, retries=retries) as response:
-        raw_body = response.read()
-    return parse_telegram_response(raw_body)
-
-
-def build_media_group_request(
-    token: str,
-    chat_id: str,
-    args: argparse.Namespace,
-    media_sources: list[str],
-    caption: str | None,
-    path_exists=None,
-) -> urllib.request.Request:
-    path_exists = Path.exists if path_exists is None else path_exists
-    media: list[dict[str, object]] = []
-    files: dict[str, object] = {}
-
-    for index, source in enumerate(media_sources):
-        normalized = normalize_media_source(source)
-        parsed = urlparse(normalized)
-        is_remote = parsed.scheme in {"http", "https"}
-        is_local_path = not is_remote and path_exists(Path(normalized))
-        media_value = normalized
-        if is_local_path:
-            attachment_name = f"file{index}"
-            media_value = f"attach://{attachment_name}"
-            files[attachment_name] = normalized
-
-        item: dict[str, object] = {"type": "photo", "media": media_value}
-        if index == 0 and caption:
-            item["caption"] = caption
-            if args.html:
-                item["parse_mode"] = "HTML"
-            elif args.markdownv2:
-                item["parse_mode"] = "MarkdownV2"
-        media.append(item)
-
-    fields: dict[str, object] = {"chat_id": chat_id, "media": json.dumps(media, ensure_ascii=False)}
-    if args.silent:
-        fields["disable_notification"] = True
-    return build_multipart_request(token, "sendMediaGroup", fields, files)
-
-
-def send_media_group(
-    token: str,
-    chat_id: str,
-    args: argparse.Namespace,
-    media_sources: list[str],
-    caption: str | None,
-    opener,
-    timeout: int = DEFAULT_TIMEOUT_SECONDS,
-    retries: int = DEFAULT_RETRY_COUNT,
-    path_exists=None,
-):
-    request = build_media_group_request(token, chat_id, args, media_sources, caption, path_exists=path_exists)
-    with open_with_retry(opener, request, timeout=timeout, retries=retries) as response:
-        raw_body = response.read()
-    return parse_telegram_response(raw_body)
 
 
 def inspect_runtime_settings(config_path: Path | None = None) -> dict[str, object]:
@@ -1638,7 +1019,9 @@ def get_expected_launcher_path() -> Path:
 
 def get_skill_paths() -> dict[str, Path]:
     codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
-    agents_skill_root = Path(os.environ.get("LEGACY_AGENTS_SKILL_DIR") or (Path.home() / ".agents" / "skills"))
+    agents_skill_root = Path(
+        os.environ.get("LEGACY_AGENTS_SKILL_DIR") or (Path.home() / ".agents" / "skills")
+    )
     claude_home = Path(os.environ.get("CLAUDE_HOME") or (Path.home() / ".claude"))
     return {
         "codex_skill": codex_home / "skills" / "notify-telegram" / "SKILL.md",
@@ -1683,7 +1066,7 @@ def run_doctor(
     else:
         add_check("chat_id", "warn", "missing TELEGRAM_CHAT_ID or config chat_id")
 
-    add_check("proxy", "ok", f"{runtime['proxy_url']} via {runtime['proxy_source']}")
+    add_check("proxy", "ok", f"configured via {runtime['proxy_source']}")
 
     expected_launcher_path = get_expected_launcher_path()
     launcher_on_path = shutil.which("notify")
@@ -1736,7 +1119,9 @@ def run_doctor(
                 timeout=timeout,
                 retries=retries,
             )
-            bot_username = get_me.get("result", {}).get("username", "<unknown>")
+            if not isinstance(get_me.get("result"), dict):
+                raise ValueError("Missing Telegram bot identity.")
+            bot_username = get_me["result"].get("username", "<unknown>")
             add_check("telegram_getMe", "ok", f"reachable as @{bot_username}")
 
             get_chat = call_telegram_json_method(
@@ -1747,9 +1132,12 @@ def run_doctor(
                 timeout=timeout,
                 retries=retries,
             )
+            delivery.verify_identity(get_me["result"], get_chat["result"], str(chat_id))
+            with delivery.journal(get_default_config_path().parent, preview=True) as store:
+                delivery.require_pair(store, token, str(chat_id))
             chat_type = get_chat.get("result", {}).get("type", "<unknown>")
             add_check("telegram_getChat", "ok", f"chat {chat_id} reachable ({chat_type})")
-        except (NotifyError, urllib.error.HTTPError, urllib.error.URLError) as exc:
+        except (NotifyError, Rejection, ValueError, urllib.error.URLError) as exc:
             add_check("telegram", "fail", str(exc))
 
     failed = any(check["status"] == "fail" for check in checks)
@@ -1770,7 +1158,7 @@ def run_doctor(
             "token_source": runtime["token_source"],
             "chat_id_source": runtime["chat_id_source"],
             "proxy_source": runtime["proxy_source"],
-            "proxy_url": runtime["proxy_url"],
+            "proxy_url": "<redacted>",
         },
     }
 
@@ -1790,8 +1178,8 @@ def run_doctor(
 def validate_doctor_args(args: argparse.Namespace) -> None:
     if not args.doctor:
         return
-    if args.json:
-        raise NotifyError("--doctor cannot be combined with --json")
+    if args.json is not None:
+        raise NotifyError("Setup commands cannot be combined with --json")
     if args.message_parts:
         raise NotifyError("--doctor cannot be combined with message text")
     if args.message_file:
@@ -1818,325 +1206,311 @@ def validate_doctor_args(args: argparse.Namespace) -> None:
         raise NotifyError("--doctor cannot be combined with --dry-run")
 
 
-def main(
-    argv=None,
-    stdin=None,
-    stdout=None,
-    stderr=None,
-    stdin_is_tty=None,
-    opener_factory=None,
-    path_exists=None,
-    stat_fn=None,
-) -> int:
+def check_keys(data, allowed):
+    extra = set(data) - allowed
+    if extra:
+        raise NotifyError("Unknown field: " + ", ".join(sorted(extra)))
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise NotifyError("Duplicate JSON field. Use each key only once.")
+    return result
+
+
+def reject_constant(value):
+    raise NotifyError("Expected a finite JSON number.")
+
+
+def check_markdown(text):
+    # A regular Markdown document is never permission to read a local path.
+    fence = None
+    for line in text.splitlines():
+        marker = re.match(r"^\s*(`{3,}|~{3,})", line)
+        if marker:
+            if not fence:
+                fence = marker[1]
+            elif marker[1].startswith(fence):
+                fence = None
+            continue
+        match = re.match(r"^\s*!\[[^\]]*\]\(([^)]+)\)\s*$", line)
+        if match and not fence and not match[1].startswith(("http://", "https://", "tg://")):
+            raise NotifyError(
+                "Local Markdown images are disabled. Declare a report attachment or use --photo."
+            )
+
+
+def text_plan(args, mode, text):
+    if mode == "markdown":
+        check_markdown(text)
+    chunks = chunk_text_message(text, message_limit_for_mode(mode))
+    if len(chunks) > 1 and mode == "html":
+        # Reject unsupported split points instead of delivering invalid fragments.
+        for chunk in chunks:
+            stack = []
+            for match in re.finditer(r"<(/?)([a-zA-Z0-9-]+)\b[^>]*>", chunk):
+                if match[1]:
+                    if not stack or stack.pop() != match[2]:
+                        raise NotifyError("HTML spans a split. Send a shorter block or use a document.")
+                else:
+                    stack.append(match[2])
+            if stack or re.search(r"<[^>]*$|&[a-zA-Z0-9#]*$", chunk):
+                raise NotifyError("HTML spans a split. Send a shorter block or use a document.")
+    if len(chunks) > 1 and mode == "markdownv2":
+        raise NotifyError("Split long MarkdownV2 into complete messages or use a document.")
+    if mode == "markdown" and len(chunks) > 1:
+        if any(re.search(r"(?m)^\s*(```|~~~|\||<details|\$\$)", c) for c in chunks):
+            raise NotifyError("Split rich text at complete blocks or attach the full report as a file.")
+    steps = []
+    for chunk in chunks:
+        if not chunk.strip():
+            continue
+        payload = build_payload("", args, chunk, mode)
+        del payload["chat_id"]
+        if steps:
+            payload["disable_notification"] = True
+        steps.append({"method": text_send_method_for_mode(mode), "payload": payload, "fallback_text": chunk})
+    if not steps:
+        raise NotifyError("Message text is empty.")
+    return steps
+
+
+def legacy_plan(args, stdin, tty):
+    media = resolve_media_inputs(args)
+    implicit = not args.json and (
+        args.message_parts == ["-"]
+        or (
+            not args.message_parts
+            and not args.message_file
+            and not tty
+            and not (media and args.caption == "-")
+        )
+    )
+    caption = resolve_caption(args, stdin, tty, message_uses_stdin=implicit)
+    message = resolve_message(args, stdin, tty, required=not media, implicit_stdin=implicit)
+    mode = resolve_mode(args)
+    quote = read_text_file(args.quote, "quote file") if args.quote else ""
+    text = build_text_body(
+        args, message, format_quote_block(quote.rstrip("\n"), mode) if quote else None, mode
+    )
+    if not media:
+        if caption or args.album or args.fallback_link:
+            raise NotifyError("Captions, albums and fallback links require media.")
+        return text_plan(args, mode, text), None
+    if args.album:
+        if not 2 <= len(media) <= TELEGRAM_MEDIA_GROUP_LIMIT:
+            raise NotifyError("Albums require at least two and at most 10 photos.")
+        if any(m["media_kind"] != "photo" for m in media):
+            raise NotifyError("Use photo media for --album, or op:method for other album types.")
+    if caption and len(caption) > TELEGRAM_CAPTION_LIMIT and mode in ("html", "markdownv2"):
+        raise NotifyError("Use a shorter formatted caption and move the rest into the message.")
+    fallback = None
+    if args.fallback_link:
+        if not args.fallback_link.startswith(("http://", "https://")):
+            raise NotifyError("Expected an HTTP(S) fallback link.")
+        fallback = text_plan(args, mode, build_fallback_text(text, args.fallback_link, caption))
+        fallback[0]["fallback"] = True
+    if not caption and mode != "markdown" and len(text) <= TELEGRAM_CAPTION_LIMIT:
+        caption, text = text, ""
+    if caption and len(caption) > TELEGRAM_CAPTION_LIMIT:
+        text = "\n\n".join(v for v in (caption[TELEGRAM_CAPTION_LIMIT:], text) if v)
+        caption = caption[:TELEGRAM_CAPTION_LIMIT]
+    result = []
+    album = {"method": "sendMediaGroup", "payload": {"media": []}, "files": {}}
+    if args.silent:
+        album["payload"]["disable_notification"] = True
+    for i, item in enumerate(media):
+        kind, src = item["media_kind"], item["source"]
+        fields = build_media_payload("", args, caption if not i else None, mode)
+        del fields["chat_id"]
+        files = {}
+        if looks_like_telegram_file_id(src):
+            ref = normalize_media_source(src)
+            if not ref or ref.startswith(("attach://", "https://", "http://")):
+                raise NotifyError("Expected a nonempty Telegram file ID.")
+        elif src.startswith(("http://", "https://")):
+            ref = src
+        else:
+            name = f"file{i}"
+            files[name] = src
+            ref = f"attach://{name}"
+        if args.album:
+            fields.pop("disable_notification", None)
+            album["payload"]["media"].append({"type": kind, "media": ref, **fields})
+            album["files"].update(files)
+        else:
+            fields[kind] = ref
+            result.append({"method": "send" + kind.title(), "payload": fields, "files": files})
+    if args.album:
+        result.append(album)
+    if text.strip():
+        result.extend(text_plan(args, mode, text))
+    return result, fallback
+
+
+def plan_input(args, stdin, tty):
+    validate_json_input_compatibility(args)
+    data = load_json_input(args.json, stdin) if args.json is not None else {}
+    identity = {}
+    fallback = None
+    if "op" in data or "version" in data or ("state" in data and "summary" in data):
+        if any(
+            (
+                args.title,
+                args.tag,
+                args.link,
+                args.album,
+                args.fallback_link,
+                args.html,
+                args.markdown,
+                args.markdownv2,
+                args.plain,
+                args.disable_web_preview,
+                args.silent,
+            )
+        ):
+            raise NotifyError("Set formatting and delivery options in the JSON operation, not CLI flags.")
+        op = data.get("op", "report")
+        if op == "report":
+            from notify_reports import plan_report, report_identity
+
+            steps = plan_report(data)
+            identity = report_identity(data)
+        elif op == "method":
+            from notify_methods import plan_method
+
+            steps = plan_method(data)
+        else:
+            raise NotifyError("Unknown operation. Expected report or method; see --capabilities.")
+    else:
+        if args.json is not None:
+            apply_json_input(args, data)
+        steps, fallback = legacy_plan(args, stdin, tty)
+    try:
+        prepare(steps)
+    except AssetError:
+        if not fallback:
+            raise
+        steps, fallback = prepare(fallback), None
+    return steps, identity, fallback
+
+
+def execute(args, stdin, tty, opener_factory):
+    if args.schema:
+        from notify_reports import report_schema
+
+        return report_schema()
+    if args.describe is not None:
+        from notify_methods import REGISTRY
+
+        if args.describe not in REGISTRY:
+            raise NotifyError("Unknown or unavailable method. See --capabilities for supported operations.")
+        return {"method": args.describe, **REGISTRY[args.describe].describe()}
+    if args.capabilities:
+        from notify_methods import capabilities
+
+        return {"operations": ["report", "method"], "version": 2, "telegram": capabilities()}
+    directory = get_default_config_path().parent
+    if not (args.pair or args.poll_actions):
+        steps, identity, fallback = plan_input(args, stdin, tty)
+        if args.dry_run:
+            with delivery.journal(directory, preview=True) as store:
+                return delivery.deliver(store, steps, identity, args)
+    token, chat, proxy = resolve_runtime_settings()
+    if not re.fullmatch("[1-9][0-9]*", chat):
+        raise NotifyError("Configure a positive numeric developer chat ID, not a group or channel.")
+    with delivery.journal(directory) as store:
+        if args.pair:
+            return delivery.pair(store, token, chat, opener_factory(proxy), args)
+        delivery.require_pair(store, token, chat)
+        opener = opener_factory(proxy)
+        if args.poll_actions:
+            return delivery.poll_actions(store, token, chat, opener, args)
+        result = delivery.deliver(store, steps, identity, args, token, chat, opener)
+        if fallback and result["state"] == "rejected" and result["parts"][0].get("code") == 400:
+            result = delivery.deliver(store, prepare(fallback), {}, args, token, chat, opener)
+        return result
+
+
+def main(argv=None, stdin=None, stdout=None, stderr=None, stdin_is_tty=None, opener_factory=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     stdin = sys.stdin if stdin is None else stdin
     stdout = sys.stdout if stdout is None else stdout
     stderr = sys.stderr if stderr is None else stderr
-    if stdin_is_tty is None:
-        stdin_is_tty = stdin.isatty()
-    if opener_factory is None:
-        opener_factory = build_http_opener
-    if path_exists is None:
-        path_exists = lambda path: Path(path).exists()
-    if stat_fn is None:
-        stat_fn = os.stat
-
+    tty = stdin.isatty() if stdin_is_tty is None else stdin_is_tty
+    opener_factory = opener_factory or build_http_opener
+    machine = bool(
+        set(argv)
+        & {
+            "--json-output",
+            "--describe",
+            "--schema",
+            "--capabilities",
+            "--pair",
+            "--poll-actions",
+            "--validate",
+        }
+    ) or any(x == "--json" or x.startswith("--json=") for x in argv)
     parser = build_parser()
 
+    def usage_error(message):
+        raise NotifyError(message)
+
+    parser.error = usage_error
     try:
         args = parser.parse_args(argv)
-        validate_doctor_args(args)
+        if (
+            not 0 <= args.retries <= 10
+            or args.timeout < 1
+            or (args.upload_timeout is not None and args.upload_timeout < 1)
+        ):
+            raise NotifyError("Set positive timeouts and between 0 and 10 retries.")
+        args.dry_run |= args.validate
+        controls = (
+            args.doctor,
+            args.pair,
+            args.poll_actions,
+            args.schema,
+            args.capabilities,
+            args.describe is not None,
+        )
+        machine |= args.describe is not None
+        if sum(controls) > 1:
+            raise NotifyError("Use just one setup or inspection command at a time.")
+        if any(controls):
+            validate_doctor_args(argparse.Namespace(**{**vars(args), "doctor": True}))
         if args.doctor:
             return run_doctor(
-                stdout,
-                stderr,
-                args.json_output,
-                opener_factory=opener_factory,
-                timeout=args.timeout,
-                retries=args.retries,
-                program_path=sys.argv[0],
+                stdout, stderr, machine, opener_factory, args.timeout, args.retries, sys.argv[0]
             )
-        validate_json_input_compatibility(args)
-        if args.json:
-            args = apply_json_input(args, load_json_input(args.json, stdin))
-        media_inputs = resolve_media_inputs(args)
-        media_source = media_inputs[0]["source"] if media_inputs else None
-        message_uses_stdin = (not args.json) and (
-            args.message_parts == ["-"] or (
-            not args.message_parts
-            and not args.message_file
-            and not stdin_is_tty
-            and not (media_source and args.caption == "-")
-            )
-        )
-        caption_text = resolve_caption(
-            args,
-            stdin,
-            stdin_is_tty=stdin_is_tty,
-            message_uses_stdin=message_uses_stdin,
-        )
-        message_text = resolve_message(
-            args,
-            stdin,
-            stdin_is_tty=stdin_is_tty,
-            required=not media_source,
-            implicit_stdin=message_uses_stdin,
-        )
-        mode = resolve_mode(args)
-        quote_text = None
-        if args.quote:
-            quote_raw = read_text_file(args.quote, "quote file")
-            if quote_raw:
-                quote_text = format_quote_block(quote_raw.rstrip("\n"), mode)
-        text = build_text_body(args, message_text, quote_text, mode)
-
-        if media_inputs:
-            if args.album:
-                if len(media_inputs) < 2:
-                    raise NotifyError("album mode requires at least two photo items")
-                if len(media_inputs) > TELEGRAM_MEDIA_GROUP_LIMIT:
-                    raise NotifyError(f"album mode allows up to {TELEGRAM_MEDIA_GROUP_LIMIT} items")
-                if any(item["media_kind"] != "photo" for item in media_inputs):
-                    raise NotifyError("album mode supports only photo media")
-            def send_fallback(opener=None):
-                fallback_text = build_fallback_text(text, args.fallback_link, caption_text)
-                if args.dry_run:
-                    emit_result(
-                        stdout,
-                        args.json_output,
-                        {
-                            "ok": True,
-                            "method": text_send_method_for_mode(mode),
-                            "sent": False,
-                            "fallback_sent": False,
-                        },
-                    )
-                    return 0
-
-                token, chat_id, proxy_url = resolve_runtime_settings()
-                actual_opener = opener or opener_factory(proxy_url)
-                outcome = send_text_body(
-                    token,
-                    chat_id,
-                    args,
-                    mode,
-                    fallback_text,
-                    actual_opener,
-                    timeout=args.timeout,
-                    retries=args.retries,
-                )
-                emit_result(
-                    stdout,
-                    args.json_output,
-                    {
-                        "ok": True,
-                        "method": outcome["method"],
-                        "sent": True,
-                        "fallback_sent": True,
-                        "chunks_sent": outcome["chunks_sent"],
-                        "degraded_to_plain": outcome["degraded_to_plain"],
-                    },
-                )
-                return 0
-
-            try:
-                for item in media_inputs:
-                    source = item["source"]
-                    media_kind = item["media_kind"]
-                    ensure_local_media_path_exists(source, path_exists)
-                    normalized_source = normalize_media_source(source)
-                    parsed_source = urlparse(normalized_source)
-                    if parsed_source.scheme not in {"http", "https"} and path_exists(normalized_source):
-                        ensure_local_media_size(normalized_source, media_kind, stat_fn=stat_fn)
-            except NotifyError:
-                if not args.fallback_link:
-                    raise
-                return send_fallback()
-
-            followup_parts: list[str] = []
-            if caption_text is not None:
-                caption_chunks = chunk_caption_text(caption_text)
-                primary_caption = caption_chunks[0] or None
-                caption_rest = "".join(caption_chunks[1:])
-                if caption_rest:
-                    followup_parts.append(caption_rest)
-                if text.strip():
-                    followup_parts.append(text)
-            elif text.strip() and mode != "markdown" and len(text) <= TELEGRAM_CAPTION_LIMIT:
-                primary_caption = text
-            else:
-                primary_caption = None
-                if text.strip():
-                    followup_parts.append(text)
-            followup_text = "\n\n".join(followup_parts)
-
-            if args.album:
-                media_methods = ["sendMediaGroup"]
-            else:
-                media_methods = [
-                    "sendPhoto" if item["media_kind"] == "photo" else "sendDocument"
-                    for item in media_inputs
-                ]
-            result_method = (
-                media_methods[0] if args.album or len(media_inputs) == 1 else "sendMedia"
-            )
-
-            if args.dry_run:
-                requests_preview = build_media_requests_preview(
-                    args, mode, media_inputs, primary_caption, followup_text
-                )
-                result = {
-                    "ok": True,
-                    "method": result_method,
-                    "methods": media_methods,
-                    "sent": False,
-                    "media_sent": False,
-                    "followup_sent": False,
-                    "fallback_sent": False,
-                    "requests": requests_preview,
-                }
-                if args.json_output:
-                    emit_result(stdout, True, result)
-                else:
-                    stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-                return 0
-
-            token, chat_id, proxy_url = resolve_runtime_settings()
-            opener = opener_factory(proxy_url)
-            media_sent_count = 0
-            try:
-                if args.album:
-                    group_size = sum(
-                        local_media_size(item["source"], path_exists, stat_fn)
-                        for item in media_inputs
-                    )
-                    send_media_group(
-                        token,
-                        chat_id,
-                        args,
-                        [item["source"] for item in media_inputs],
-                        primary_caption,
-                        opener,
-                        timeout=compute_upload_timeout(args, group_size),
-                        retries=args.retries,
-                        path_exists=lambda path: path_exists(str(path)),
-                    )
-                    media_sent_count = len(media_inputs)
-                else:
-                    for index, item in enumerate(media_inputs):
-                        media_kind = item["media_kind"]
-                        item_size = local_media_size(item["source"], path_exists, stat_fn)
-                        send_media(
-                            token,
-                            "sendPhoto" if media_kind == "photo" else "sendDocument",
-                            "photo" if media_kind == "photo" else "document",
-                            item["source"],
-                            build_media_payload(chat_id, args, primary_caption if index == 0 else None, mode),
-                            opener,
-                            timeout=compute_upload_timeout(args, item_size),
-                            retries=args.retries,
-                            path_exists=lambda path: path_exists(str(path)),
-                        )
-                        media_sent_count += 1
-            except (NotifyError, urllib.error.HTTPError, urllib.error.URLError):
-                if not args.fallback_link or media_sent_count > 0:
-                    raise
-                return send_fallback(opener=opener)
-            degraded_to_plain = False
-            followup_chunks_sent = 0
-            if followup_text:
-                outcome = send_text_body(
-                    token,
-                    chat_id,
-                    args,
-                    mode,
-                    followup_text,
-                    opener,
-                    timeout=args.timeout,
-                    retries=args.retries,
-                )
-                degraded_to_plain = outcome["degraded_to_plain"]
-                followup_chunks_sent = outcome["chunks_sent"]
+        result = execute(args, stdin, tty, opener_factory)
+        if machine or args.dry_run:
+            emit_result(stdout, True, result)
+        if not result.get("ok", True):
+            if not machine:
+                stderr.write("notify: " + result["error"] + "\n")
+            return 1
+        return 0
+    except (Rejection, NotifyError, OSError, ValueError, sqlite3.Error, RecursionError, OverflowError) as exc:
+        code = 1 if isinstance(exc, (Rejection, sqlite3.Error, OSError)) else 2
+        message = redact(str(exc))
+        if machine:
             emit_result(
                 stdout,
-                args.json_output,
+                True,
                 {
-                    "ok": True,
-                    "method": result_method,
-                    "methods": media_methods,
-                    "sent": True,
-                    "media_sent": True,
-                    "followup_sent": bool(followup_text),
-                    "followup_chunks_sent": followup_chunks_sent,
-                    "degraded_to_plain": degraded_to_plain,
-                    "fallback_sent": False,
+                    "ok": False,
+                    "state": getattr(exc, "state", "invalid"),
+                    "exit_code": code,
+                    "error_type": "notify",
+                    "message": message,
+                    "error": message,
                 },
             )
-            return 0
-
-        if args.dry_run:
-            requests_preview = [
-                {
-                    "method": text_send_method_for_mode(mode),
-                    "payload": build_payload("<chat_id>", args, chunk, mode),
-                }
-                for chunk in chunk_text_message(text, max_length=message_limit_for_mode(mode))
-            ]
-            result = {
-                "ok": True,
-                "method": text_send_method_for_mode(mode),
-                "sent": False,
-                "fallback_sent": False,
-                "requests": requests_preview,
-            }
-            if args.json_output:
-                emit_result(stdout, True, result)
-            else:
-                stdout.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-            return 0
-
-        token, chat_id, proxy_url = resolve_runtime_settings()
-        opener = opener_factory(proxy_url)
-        outcome = send_text_body(
-            token,
-            chat_id,
-            args,
-            mode,
-            text,
-            opener,
-            timeout=args.timeout,
-            retries=args.retries,
-        )
-        emit_result(
-            stdout,
-            args.json_output,
-            {
-                "ok": True,
-                "method": outcome["method"],
-                "sent": True,
-                "chunks_sent": outcome["chunks_sent"],
-                "degraded_to_plain": outcome["degraded_to_plain"],
-                "fallback_sent": False,
-            },
-        )
-        return 0
-    except NotifyError as exc:
-        emit_result(stdout, getattr(args, "json_output", False) if "args" in locals() else False, {"ok": False, "error_type": "notify", "message": str(exc)})
-        print(f"notify: error: {exc}", file=stderr)
-        return 2
-    except urllib.error.HTTPError as exc:
-        try:
-            detail = exc.read().decode("utf-8", errors="replace")
-        except Exception:
-            detail = str(exc)
-        emit_result(stdout, getattr(args, "json_output", False) if "args" in locals() else False, {"ok": False, "error_type": "http", "status_code": exc.code, "message": detail})
-        print(f"notify: HTTP error {exc.code}: {detail}", file=stderr)
-        return 1
-    except urllib.error.URLError as exc:
-        reason = getattr(exc, "reason", exc)
-        emit_result(stdout, getattr(args, "json_output", False) if "args" in locals() else False, {"ok": False, "error_type": "network", "message": str(reason)})
-        print(f"notify: proxy/network error: {reason}", file=stderr)
-        return 1
+        else:
+            stderr.write(f"notify: {message}\n")
+        return code
 
 
 if __name__ == "__main__":

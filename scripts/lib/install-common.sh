@@ -89,6 +89,7 @@ copy_skill_dir() {
 }
 
 print_config_hint() {
+  log "Operator setup: start a private chat with the bot, check the configured recipient, then run notify --pair."
   log "Config file location: $NOTIFY_INSTALL_CONFIG_DIR/config.json"
   if [ ! -f "$NOTIFY_INSTALL_CONFIG_DIR/config.json" ]; then
     log "Create it from config.example.json or use TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID."
