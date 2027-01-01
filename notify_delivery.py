@@ -52,7 +52,11 @@ def journal(directory, preview=False):
                 yield Journal(db)
         return
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with _journal_lock(path):
+    # macOS flock and Windows byte-range locks conflict with SQLite's own locks.
+    # Serialize senders on a separate inode, leaving the database readable.
+    with _journal_lock(path.with_suffix(".lock")):
+        if os.name != "nt":
+            os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
         with closing(sqlite3.connect(path, isolation_level=None)) as db:
             db.execute("CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             yield Journal(db)
@@ -63,11 +67,9 @@ def _journal_lock(path):
     if os.name == "nt":
         import msvcrt
 
-        # Never byte-lock the database itself on Windows: that blocks SQLite reads.
-        lock = path.with_suffix(".lock")
-        if lock.is_symlink():
+        if path.is_symlink():
             raise ValueError("Unsafe delivery lock path.")
-        with lock.open("a+b") as stream:
+        with path.open("a+b") as stream:
             stream.seek(0)
             msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
             try:

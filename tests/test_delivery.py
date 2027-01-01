@@ -148,6 +148,15 @@ class DeliveryTests(unittest.TestCase):
         for word in (b"fixture", b"Building", b"Healthy", b"deploy/123"):
             self.assertNotIn(word, db)
 
+    def test_sender_lock_is_separate_from_sqlite_and_allows_readers(self):
+        with delivery.journal(self.directory) as writer:
+            writer.put("marker", "committed")
+            lock = self.directory / "delivery.lock"
+            self.assertTrue(lock.is_file())
+            self.assertFalse(lock.samefile(self.directory / "delivery.sqlite3"))
+            with delivery.journal(self.directory, preview=True) as reader:
+                self.assertEqual(reader.get("marker"), "committed")
+
     def test_concurrent_same_revision_sends_once(self):
         self.pair()
         self.api.answers.append({"message_id": 9})
