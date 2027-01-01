@@ -6,7 +6,7 @@ Send a clear Telegram DM from an agent to one paired developer. Pass facts as JS
 
 ## Preview without a bot
 
-Python 3.10+ on Linux or macOS, standard library only. Run from the project containing the files to send. From this checkout:
+Python 3.10+ on Linux, macOS or Windows. No runtime dependencies outside the standard library. Run from the project containing the files to send. From this checkout:
 
 ```bash
 uv run --no-project python notify_cli.py --validate --json - <<'JSON'
@@ -43,13 +43,39 @@ This is a formatting example, not a Telegram screenshot. `--validate` and `--dry
 
 ## Install and pair
 
-Use `git clone` to obtain the repository, or `git pull --ff-only` to update a clean checkout. Run one installer from a trusted checkout. The launcher points to that checkout, so leave it in place. Alternatively, install the Python package for the `notify` and `notify-telegram-cli` entry points.
+### Put `notify` on PATH
+
+From a trusted `git clone` of this repository, run **one** command. Use a permanent Python 3.10+ installation. The installer works offline, bundles the CLI into a single launcher, and adds its directory to the persistent `PATH`. The source checkout is not needed to run it. Keep the selected Python interpreter installed.
+
+| Platform | Current user (recommended) | All users (administrator) |
+|---|---|---|
+| macOS or Linux | `python3 install.py` | `sudo python3 install.py --system` |
+| Windows, PowerShell or cmd | `py -3 install.py` | `py -3 install.py --system` in an elevated terminal |
+
+Use a trusted, **machine-wide** Python for `--system`, not a virtual environment or a Python installed under a user's home. Windows needs the standard Python distribution with `ensurepip` for the native `.exe` launcher. If `py` is unavailable, use `python` instead.
+
+**Restart the terminal and the agent process** so they inherit the new environment. If a desktop launcher still has the old `PATH`, sign out and back in. Check `notify --help` from another directory. Use `command -v notify` on macOS/Linux or `where.exe notify` on Windows to detect another installation taking precedence. Services and IDEs with a custom `PATH` may need the full executable path.
+
+- **Linux/macOS:** user installs go to `~/.local/share/notify-telegram-cli/bin`. The installer adds a guarded block to `.profile`, `.bashrc`, existing Bash login files, `.zprofile`, `.zshrc` and a Fish 3.2+ `conf.d` file. It respects `ZDOTDIR` and `XDG_CONFIG_HOME`. All-users installs go to `/usr/local/bin` with `/etc/profile.d/notify-telegram-cli.sh` on Linux or `/etc/paths.d/notify-telegram-cli` on macOS.
+- **Windows:** `%LOCALAPPDATA%\notify-telegram-cli\bin` (User Path) or `%ProgramFiles%\notify-telegram-cli\bin` (Machine Path). Existing entries and unexpanded environment variables are preserved. Use forward slashes for relative paths in JSON.
+- **Preview, update, remove:** append `--dry-run` to preview. Run the same command again after `git pull --ff-only` to upgrade. Append `--uninstall` to remove the managed launcher and PATH changes; repeat `--system` for all-users removal. Existing unrelated launchers are not overwritten. Remove any older checkout-linked launcher separately if it shadows this one.
+
+Only the executable is shared. **No Telegram credentials are written to PATH, shell profiles or the registry.** Each account keeps its own configuration and pairing. The installer does not send a message or change those files.
+
+<details>
+<summary>Alternative: checkout-linked Bash launchers and agent skills</summary>
+
+These older scripts require the checkout to stay in place. They do not persist PATH changes. Use them instead of the bundled installer, or copy the [agent skill](skills/notify-telegram/SKILL.md) separately. The Python package also provides `notify` and `notify-telegram-cli` entry points.
 
 ```bash
 ./scripts/install-notify.sh         # just ~/.local/bin/notify
 ./scripts/install-codex-skill.sh    # launcher + Codex and ~/.agents skills
 ./scripts/install-claude-skill.sh   # launcher + Claude skill
 ```
+
+</details>
+
+### Pair the developer account
 
 1. The developer starts a private conversation with their bot. Configure `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` through the runtime's secret environment. Use the developer's **positive numeric private chat ID**. Environment variables take precedence over the optional local `~/.config/notify-telegram-cli/config.json` ([template](config.example.json)). Never put secrets in this repository, arguments or chat. Keep any existing local config owner-readable only.
 2. The existing proxy default is `http://127.0.0.1:10809`. Set `TELEGRAM_PROXY_URL=none` for a direct connection or supply a trusted proxy. No automatic bypass.

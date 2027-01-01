@@ -1012,9 +1012,19 @@ def inspect_runtime_settings(config_path: Path | None = None) -> dict[str, objec
 
 def get_expected_launcher_path() -> Path:
     bin_dir = os.environ.get("NOTIFY_INSTALL_BIN_DIR")
+    name = "notify.exe" if os.name == "nt" else "notify"
     if bin_dir:
-        return Path(bin_dir) / "notify"
-    return Path.home() / ".local" / "bin" / "notify"
+        return Path(bin_dir) / name
+    if os.name == "nt":
+        roots = [Path(os.environ[k]) for k in ("LOCALAPPDATA", "ProgramFiles") if k in os.environ]
+        choices = [root / "notify-telegram-cli" / "bin" / name for root in roots]
+    else:
+        choices = [
+            Path.home() / ".local/share/notify-telegram-cli/bin/notify",
+            Path.home() / ".local/bin/notify",
+            Path("/usr/local/bin/notify"),
+        ]
+    return next((p for p in choices if p.exists()), choices[0] if choices else Path.home() / name)
 
 
 def get_skill_paths() -> dict[str, Path]:
@@ -1075,7 +1085,7 @@ def run_doctor(
     if raw_program_path:
         candidate = Path(raw_program_path)
         try:
-            if candidate.exists() and candidate.name == "notify":
+            if candidate.exists() and candidate.name.lower() in {"notify", "notify.exe"}:
                 invoked_launcher_path = candidate.resolve()
         except OSError:
             invoked_launcher_path = None

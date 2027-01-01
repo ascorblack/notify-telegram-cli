@@ -5,7 +5,6 @@ from __future__ import annotations
 from contextlib import contextmanager, closing
 from datetime import datetime
 import copy
-import fcntl
 import json
 import math
 import os
@@ -53,14 +52,40 @@ def journal(directory, preview=False):
                 yield Journal(db)
         return
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+    # macOS flock and Windows byte-range locks conflict with SQLite's own locks.
+    # Serialize senders on a separate inode, leaving the database readable.
+    with _journal_lock(path.with_suffix(".lock")):
+        if os.name != "nt":
+            os.close(os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600))
         with closing(sqlite3.connect(path, isolation_level=None)) as db:
             db.execute("CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
             yield Journal(db)
-    finally:
-        os.close(fd)
+
+
+@contextmanager
+def _journal_lock(path):
+    if os.name == "nt":
+        import msvcrt
+
+        if path.is_symlink():
+            raise ValueError("Unsafe delivery lock path.")
+        with path.open("a+b") as stream:
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
 
 
 def verify_identity(bot, chat, chat_id):

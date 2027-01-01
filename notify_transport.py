@@ -75,11 +75,48 @@ class AssetError(ValueError):
     pass
 
 
+def _open_windows(path):
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    # Reject junctions, alternate data streams, device names and links. Resolve the
+    # opened handle too: validating the pathname alone is racy during an upload.
+    if (
+        path.anchor
+        or (os.path.isreserved(path) if hasattr(os.path, "isreserved") else path.is_reserved())
+        or any(":" in part or part.endswith((" ", ".")) for part in path.parts)
+    ):
+        raise AssetError("Invalid Windows attachment path.")
+    expected = Path.cwd().resolve()
+    for part in path.parts:
+        expected /= part
+        if expected.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            raise AssetError("Reparse points are not permitted in attachment paths.")
+    fd = os.open(expected, os.O_RDONLY | os.O_BINARY)
+    try:
+        get_path = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+        get_path.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+        get_path.restype = wintypes.DWORD
+        buf = ctypes.create_unicode_buffer(32768)
+        n = get_path(msvcrt.get_osfhandle(fd), buf, len(buf), 0)
+        if not 0 < n < len(buf) or Path(buf.value.removeprefix("\\\\?\\")) != expected:
+            raise AssetError("The opened attachment does not match the workspace path.")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 @contextmanager
 def local_file(source, limit):
     """Open beneath cwd, without following links, including intermediate components."""
-    if not isinstance(source, str) or not source or re.search(r'[\x00-\x1f"\\]', source):
+    if not isinstance(source, str) or not source or re.search(r'[\x00-\x1f"]', source):
         raise AssetError("Invalid local filename.")
+    if "\\" in source:
+        if os.name != "nt":
+            raise AssetError("Invalid local filename.")
+        source = source.replace("\\", "/")
     path = Path(source)
     if path.is_absolute():
         try:
@@ -100,15 +137,18 @@ def local_file(source, limit):
     ):
         raise AssetError("Refusing a sensitive or out-of-workspace path.")
     try:
-        directory = os.open(".", os.O_DIRECTORY | os.O_RDONLY)
-        try:
-            for segment in path.parts[:-1]:
-                child = os.open(segment, os.O_NOFOLLOW | os.O_DIRECTORY | os.O_RDONLY, dir_fd=directory)
+        if os.name == "nt":
+            fd = _open_windows(path)
+        else:
+            directory = os.open(".", os.O_DIRECTORY | os.O_RDONLY)
+            try:
+                for segment in path.parts[:-1]:
+                    child = os.open(segment, os.O_NOFOLLOW | os.O_DIRECTORY | os.O_RDONLY, dir_fd=directory)
+                    os.close(directory)
+                    directory = child
+                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            finally:
                 os.close(directory)
-                directory = child
-            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-        finally:
-            os.close(directory)
     except OSError:
         raise AssetError("Local file does not exist, is a symlink or cannot be read.") from None
     if not stat.S_ISREG(os.fstat(fd).st_mode):
