@@ -8,4 +8,6 @@ build/
 *.egg-info/
 .env
 config.local.json
-docs/
+docs/*
+!docs/reports.md
+!docs/methods.md

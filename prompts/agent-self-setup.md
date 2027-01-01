@@ -1,3 +1,5 @@
+> Pairing is an operator action. Do not run `--pair` or consume updates. If the developer has not paired the profile yet, show the offline preview instead: `notify --validate --json '{"state":"succeeded","summary":"Preview only"}'`. No real test messages.
+
 Use this prompt with an agent when you want it to install `notify` or install `notify` plus the local Telegram skill for a specific CLI.
 
 ## Notify Only

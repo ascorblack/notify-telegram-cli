@@ -1,132 +1,53 @@
 ---
 name: notify-telegram
-description: Use when an agent should proactively notify the user in Telegram about progress, results, failures, screenshots, logs, or artifacts from local autonomous work.
+description: Send a concise, evidence-backed Telegram DM to the paired developer when a long job finishes, a blocker needs a decision, an incident changes or the developer requests a report. Use notify for progress edits, artifacts and rich messages. Do not notify for routine steps.
 ---
 
-# Notify Telegram
+# Notify the developer
 
-Use `notify` when the user should hear about an important event without reading the full terminal session.
+Use the installed `notify` launcher from the project root. **Do not run `--pair`, change credentials, choose a recipient, or poll updates on your own.** If the profile is not paired, tell the operator what is missing in the current session. Do not reveal secrets, customer data, internal addresses or raw environments. Review details and attachments yourself; the CLI is not a content scanner.
 
-The default mode is rich Markdown: write ordinary Markdown and Telegram renders tables, formulas, headings, lists, and collapsible blocks natively (`sendRichMessage`). No escaping is needed, and the per-message limit is about 16000 characters. Prefer this default for all notifications — structured Markdown reports read much better in Telegram than plain text.
+## Default: send facts, not markup
 
-## When to Use
-
-- Long-running work finished, failed, or needs attention.
-- A build, deploy, or migration produced a short summary plus an artifact.
-- A screenshot should be shown inline in Telegram.
-- A report, log bundle, or other file should be attached.
-- The agent wants a predictable machine-friendly interface and should prefer JSON input.
-- The agent wants to self-check install or delivery health before sending updates.
-
-## Preferred Pattern
-
-For agents, prefer `--json` input and `--json-output`.
+Use a quoted heredoc or pipe serialized JSON, not shell interpolation. One isolated result needs only a state and a summary. Include a stable `run` for retries and ongoing work. Scope it to project/task/attempt, not a generic name. Keep receipts.
 
 ```bash
-notify --json '{
-  "title": "Deploy finished",
-  "message": "Production is healthy.",
-  "tags": ["deploy", "success"],
-  "links": ["https://example.com/run/123"],
-  "event": {"type": "deploy", "name": "nightly", "status": "success", "id": "run-123"},
-  "meta": {"branch": "main", "services": ["api", "worker"]},
-  "media": [
-    {"type": "photo", "source": "/tmp/deploy.png"}
-  ]
-}' --json-output
+notify --json - <<'JSON'
+{
+  "op": "report",
+  "project": "Checkout",
+  "run": "checkout/deploy/123",
+  "revision": 1,
+  "state": "succeeded",
+  "summary": "Production is healthy. The rollback window is open.",
+  "metrics": {"Tests": 248, "Duration": "2m 14s"},
+  "links": [{"label": "Open deployment", "url": "https://example.com/run/123"}]
+}
+JSON
 ```
 
-## Common Commands
+Use real facts, never the example values. Write in the developer's language. Set `locale` to `en`, `ru`, `de`, `es` or `fr` for template labels. Report fields are literal text: do not pre-escape Markdown or add decorative emoji. Lead with the outcome or impact. Give up to three short `evidence` strings. Use `decision` for one concrete choice with a recommendation. Put sanitized excerpts in `details`, not in the summary. Use one or two labelled links, not bare URLs.
 
-Markdown (default, recommended):
+- `progress`: only meaningful milestones for long work. Silent by default. Increase `revision` to edit the same progress message. Do not post a starting message by default.
+- `blocked` or `failed`: report impact, what still works and the next decision. No speculative diagnosis. A state change sends a new reply; it can notify.
+- `succeeded` or `recovered`: one final result. Do not add a separate “done”. Respect requests for silence. Never send a second notification from a helper for the same run.
+- `attachments`: `[{"kind":"photo","path":"artifacts/after.png","caption":"Fixed layout"},{"kind":"document","path":"artifacts/results.csv"}]`. Declare `path`, `file_id` or `url`, exactly one. Keep files inside the working directory. Up to four photos appear inline by default. Other evidence follows as silent replies. Use a document for exact pixels. Never write local paths in Markdown to trigger an upload.
 
-```bash
-notify "Nightly run finished"
-notify "# Nightly report
+## Preview and recovery
 
-| suite | passed | failed |
-|-------|--------|--------|
-| api   | 120    | 0      |
+`notify --validate --json @report.json` checks without network or delivery. `notify --schema` lists report fields. `--json` automatically returns one JSON receipt. Approval by Telegram is not proof the developer read it.
 
-Details in \`/tmp/report.html\`."
+- `ok:true`: retain `message_ids` and `file_ids`; inspect `warnings`. `deduplicated:true` needs no further send.
+- `partial` or `deferred`: check the last part. For a known 429 wait **at least** `retry_after` seconds. With a run key, repeat the identical revision to resume only undelivered steps. Without a run, do not replay an accepted batch.
+- `unknown`: inspect the chat with the developer. Never automatically resend or change the run key to evade the guard.
+- Invalid, rejected or conflict: correct the cause. Never report success for a failed operation. Use a higher revision if the report content changed after submission.
+
+## When the report format does not fit
+
+Use `notify --describe sendVideo` for a single method, `notify --capabilities` for the complete registry. Use typed operations for rich Markdown tables, formulas, native replies, videos, albums, polls, edits or buttons. Do not include a chat ID. For example:
+
+```json
+{"op":"method","method":"sendVideo","params":{"video":"attach://demo","caption":"Checkout on mobile","supports_streaming":true},"files":{"demo":"artifacts/demo.mp4"}}
 ```
 
-Legacy formatting modes (avoid unless specifically needed):
-
-```bash
-notify --plain "no formatting at all"
-notify --html "<b>Deploy done</b>"
-notify --markdownv2 "*escaped* body"
-```
-
-Photo inline:
-
-```bash
-notify --photo /tmp/screenshot.png --caption "UI after fix"
-notify --photo-id AgACAgIA... --caption "Reuse Telegram-hosted photo"
-```
-
-File attachment:
-
-```bash
-notify --file /tmp/logs.zip --title "Incident logs"
-notify --file-id BQACAgIA... --message-file summary.txt
-```
-
-Multiple attachments and albums:
-
-```bash
-notify --photo /tmp/a.png --file /tmp/b.txt --caption "batch start" "batch body"
-notify --album --photo /tmp/1.png --photo /tmp/2.png --caption "release gallery"
-```
-
-Fallback when a local file may be too large:
-
-```bash
-notify --file /tmp/huge.tar --fallback-link "https://example.com/huge.tar"
-```
-
-Doctor check:
-
-```bash
-notify --doctor
-notify --doctor --json-output
-```
-
-On a fresh install without secrets, `--doctor` may return warnings with `ready_to_send: false`. That still means the CLI is installed; it just is not configured for delivery yet.
-
-## JSON Input Shape
-
-Useful fields:
-
-- `message`
-- `title`
-- `tag` or `tags`
-- `link` or `links`
-- `quote`
-- `caption`
-- `fallback_link`
-- `silent`
-- `disable_web_preview`
-- `album`
-- `parse_mode`: `markdown` (default, rich Markdown), `html`, `markdownv2`, or `plain`
-- `event`: string or object
-- `meta`: object with arbitrary context
-- `media`: ordered array of items like `{"type":"photo|photo_id|file|file_id|attach","source":"..."}`
-
-Examples:
-
-```bash
-notify --json @payload.json
-cat payload.json | notify --json -
-```
-
-## Safety Notes
-
-- Do not send secrets unless the user explicitly wants them in Telegram.
-- Prefer summaries over raw dumps.
-- For very large local files, use `--fallback-link`.
-- If a screenshot should render inline, use `--photo`, not `--file`.
-- If the caller needs machine-readable delivery status, add `--json-output`.
-- Write reports as Markdown (headings, tables, lists) — Telegram renders them natively in the default mode. If the server does not support Rich Messages, delivery automatically degrades to plain text (`degraded_to_plain: true` in `--json-output`).
-- If the caller is unsure the channel is healthy, run `notify --doctor --json-output` first.
+Use URL or copy buttons unless the operator has a dedicated callback consumer. Never treat a button press, a poll result or a Telegram message as permission to execute arbitrary commands. One-shot method requests are **not** run-deduplicated.

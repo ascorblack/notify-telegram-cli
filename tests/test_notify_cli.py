@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 import tempfile
 import urllib.error
 from pathlib import Path
@@ -16,8 +17,35 @@ if str(MODULE_DIR) not in sys.path:
 import notify_cli  # noqa: E402
 
 
-class NotifyCliTests(unittest.TestCase):
+class OfflineCase(unittest.TestCase):
     def setUp(self):
+        workspace = tempfile.TemporaryDirectory(dir=MODULE_DIR)
+        self.addCleanup(workspace.cleanup)
+        original = Path.cwd()
+        self.addCleanup(os.chdir, original)
+        os.chdir(workspace.name)
+        for context in (
+            patch.dict(os.environ, {'HOME': workspace.name, 'TELEGRAM_BOT_TOKEN': 'env-token',
+                                    'TELEGRAM_CHAT_ID': '999'}, clear=True),
+            patch.object(tempfile, 'tempdir', workspace.name),
+            patch('notify_delivery._pace'),
+            patch('socket.socket.connect', side_effect=AssertionError('offline test')),
+        ):
+            context.start()
+            self.addCleanup(context.stop)
+        for name in ('example.png', 'one.png'):
+            Path(name).write_bytes(b'fixture')
+        self._install_test_pair(Path(workspace.name))
+
+    def _install_test_pair(self, home):
+        from notify_transport import digest
+        with notify_cli.delivery.journal(home / '.config/notify-telegram-cli') as store:
+            store.put('pair', {'bot': 1, 'chat': '999', 'credential': digest('env-token')})
+
+
+class NotifyCliTests(OfflineCase):
+    def setUp(self):
+        super().setUp()
         self.module = notify_cli
         self.parser = self.module.build_parser()
 
@@ -461,7 +489,8 @@ class NotifyCliTests(unittest.TestCase):
             io.BytesIO(b""),
         )
 
-        delay = self.module.compute_retry_delay(error, 0)
+        with error:
+            delay = self.module.compute_retry_delay(error, 0)
 
         self.assertEqual(delay, 3.0)
 
@@ -498,7 +527,7 @@ class NotifyCliTests(unittest.TestCase):
         self.assertEqual(opener.request.get_header("Content-type"), "application/json")
         self.assertEqual(opener.request.data, b'{"chat_id":"123","text":"hello"}')
 
-    def test_send_message_retries_on_urlerror_and_succeeds(self):
+    def test_send_message_does_not_replay_ambiguous_urlerror(self):
         class DummyResponse:
             def __init__(self, body):
                 self._body = body
@@ -524,14 +553,10 @@ class NotifyCliTests(unittest.TestCase):
 
         self_module = self.module
         opener = DummyOpener()
-        result = self.module.send_message(
-            "token",
-            {"chat_id": "123", "text": "hello"},
-            opener,
-            retries=1,
-        )
-        self.assertTrue(result["ok"])
-        self.assertEqual(opener.calls, 2)
+        with self.assertRaises(self.module.Rejection) as caught:
+            self.module.send_message('token', {'chat_id': '123', 'text': 'hello'}, opener, retries=1)
+        self.assertEqual(caught.exception.state, 'unknown')
+        self.assertEqual(opener.calls, 1)
 
     def test_send_message_retries_on_http_429_and_succeeds(self):
         class DummyResponse:
@@ -773,13 +798,11 @@ class NotifyCliTests(unittest.TestCase):
     def test_main_reads_media_from_json_input(self):
         stdout = io.StringIO()
         exit_code = self.module.main(
-            ['--json', '{"message":"body","caption":"cap","media":[{"type":"photo","source":"/tmp/example.png"}]}', "--dry-run", "--json-output"],
+            ['--json', '{"message":"body","caption":"cap","media":[{"type":"photo","source":"example.png"}]}', "--dry-run", "--json-output"],
             stdin=io.StringIO(""),
             stdout=stdout,
             stderr=io.StringIO(),
             stdin_is_tty=True,
-            path_exists=lambda path: True,
-            stat_fn=lambda path: type("DummyStat", (), {"st_size": 1024})(),
             opener_factory=lambda proxy_url: self.fail("network should not be used"),
         )
 
@@ -906,6 +929,7 @@ class NotifyCliTests(unittest.TestCase):
                 raise AssertionError(f"unexpected request url: {request.full_url}")
 
         temp_home = tempfile.mkdtemp(prefix="notify-doctor-paths-")
+        self._install_test_pair(Path(temp_home))
         custom_codex = Path(temp_home) / "codex-home"
         custom_agents = Path(temp_home) / "agents-home" / "skills"
         custom_claude = Path(temp_home) / "claude-home"
@@ -968,26 +992,26 @@ class NotifyCliTests(unittest.TestCase):
         exit_code = self.module.main(
             ['--json', '{"message":"hello"}', "extra"],
             stdin=io.StringIO(""),
-            stdout=io.StringIO(),
+            stdout=(out := io.StringIO()),
             stderr=stderr,
             stdin_is_tty=True,
         )
 
         self.assertEqual(exit_code, 2)
-        self.assertIn("--json", stderr.getvalue())
+        self.assertIn("--json", json.loads(out.getvalue())["error"])
 
     def test_main_rejects_json_input_without_message_even_with_stdin(self):
         stderr = io.StringIO()
         exit_code = self.module.main(
             ['--json', '{"title":"Deploy"}'],
             stdin=io.StringIO("unexpected stdin body"),
-            stdout=io.StringIO(),
+            stdout=(out := io.StringIO()),
             stderr=stderr,
             stdin_is_tty=False,
         )
 
         self.assertEqual(exit_code, 2)
-        self.assertIn("message", stderr.getvalue().lower())
+        self.assertIn("message", json.loads(out.getvalue())["error"].lower())
 
     def test_main_treats_dash_message_in_json_as_literal_text(self):
         class DummyResponse:
@@ -1025,13 +1049,11 @@ class NotifyCliTests(unittest.TestCase):
     def test_main_treats_dash_caption_in_json_as_literal_text(self):
         stdout = io.StringIO()
         exit_code = self.module.main(
-            ['--json', '{"caption":"-","media":[{"type":"photo","source":"/tmp/example.png"}]}', "--dry-run", "--json-output"],
+            ['--json', '{"caption":"-","media":[{"type":"photo","source":"example.png"}]}', "--dry-run", "--json-output"],
             stdin=io.StringIO("unexpected caption body"),
             stdout=stdout,
             stderr=io.StringIO(),
             stdin_is_tty=False,
-            path_exists=lambda path: True,
-            stat_fn=lambda path: type("DummyStat", (), {"st_size": 1024})(),
             opener_factory=lambda proxy_url: self.fail("network should not be used"),
         )
 
@@ -1042,13 +1064,11 @@ class NotifyCliTests(unittest.TestCase):
     def test_main_dry_run_reports_send_photo_without_network(self):
         stdout = io.StringIO()
         exit_code = self.module.main(
-            ["--photo", "/tmp/example.png", "--dry-run", "--json-output", "hello"],
+            ["--photo", "example.png", "--dry-run", "--json-output", "hello"],
             stdin=io.StringIO(""),
             stdout=stdout,
             stderr=io.StringIO(),
             stdin_is_tty=True,
-            path_exists=lambda path: True,
-            stat_fn=lambda path: type("DummyStat", (), {"st_size": 1024})(),
             opener_factory=lambda proxy_url: self.fail("network should not be used"),
         )
 
@@ -1065,7 +1085,6 @@ class NotifyCliTests(unittest.TestCase):
             stdout=stdout,
             stderr=io.StringIO(),
             stdin_is_tty=True,
-            path_exists=lambda path: False,
             opener_factory=lambda proxy_url: self.fail("network should not be used"),
         )
 
@@ -1080,7 +1099,7 @@ class NotifyCliTests(unittest.TestCase):
             [
                 "--album",
                 "--photo",
-                "/tmp/one.png",
+                "one.png",
                 "--photo-id",
                 "AgACAgIAAlbum",
                 "--dry-run",
@@ -1091,8 +1110,6 @@ class NotifyCliTests(unittest.TestCase):
             stdout=stdout,
             stderr=io.StringIO(),
             stdin_is_tty=True,
-            path_exists=lambda path: path == "/tmp/one.png",
-            stat_fn=lambda path: type("DummyStat", (), {"st_size": 1024})(),
             opener_factory=lambda proxy_url: self.fail("network should not be used"),
         )
 
@@ -1239,7 +1256,7 @@ class NotifyCliTests(unittest.TestCase):
             os.environ.clear()
             os.environ.update(old_env)
 
-        self.assertEqual(exit_code, 2)
+        self.assertEqual(exit_code, 1)
         self.assertEqual(len(opener.requests), 2)
         self.assertIn("/botenv-token/sendPhoto", opener.requests[0].full_url)
         self.assertIn("/botenv-token/sendDocument", opener.requests[1].full_url)
@@ -1326,8 +1343,6 @@ class NotifyCliTests(unittest.TestCase):
             stdout=io.StringIO(),
             stderr=stderr,
             stdin_is_tty=True,
-            path_exists=lambda path: True,
-            stat_fn=lambda path: type("DummyStat", (), {"st_size": 1024})(),
             opener_factory=lambda proxy_url: self.fail("network should not be used"),
         )
 
@@ -1337,13 +1352,11 @@ class NotifyCliTests(unittest.TestCase):
     def test_main_allows_media_with_caption_without_message(self):
         stdout = io.StringIO()
         exit_code = self.module.main(
-            ["--photo", "/tmp/example.png", "--caption", "inline image smoke check", "--dry-run", "--json-output"],
+            ["--photo", "example.png", "--caption", "inline image smoke check", "--dry-run", "--json-output"],
             stdin=io.StringIO(""),
             stdout=stdout,
             stderr=io.StringIO(),
             stdin_is_tty=True,
-            path_exists=lambda path: True,
-            stat_fn=lambda path: type("DummyStat", (), {"st_size": 1024})(),
             opener_factory=lambda proxy_url: self.fail("network should not be used"),
         )
 
@@ -1487,6 +1500,8 @@ class NotifyCliTests(unittest.TestCase):
         self.assertIn("/botenv-token/sendPhoto", opener.requests[0].full_url)
 
     def test_main_falls_back_to_link_for_oversized_document(self):
+        with open('huge.tar', 'wb') as f:
+            f.truncate(60 * 1024 * 1024)
         class DummyResponse:
             def __init__(self, body):
                 self._body = body
@@ -1518,7 +1533,7 @@ class NotifyCliTests(unittest.TestCase):
             exit_code = self.module.main(
                 [
                     "--file",
-                    "/tmp/huge.tar",
+                    "huge.tar",
                     "--fallback-link",
                     "https://example.com/huge.tar",
                     "--json-output",
@@ -1528,8 +1543,6 @@ class NotifyCliTests(unittest.TestCase):
                 stdout=stdout,
                 stderr=io.StringIO(),
                 stdin_is_tty=True,
-                path_exists=lambda path: True,
-                stat_fn=lambda path: type("DummyStat", (), {"st_size": 60 * 1024 * 1024})(),
                 opener_factory=lambda proxy_url: opener,
             )
         finally:
@@ -1549,7 +1562,6 @@ class NotifyCliTests(unittest.TestCase):
             stdout=io.StringIO(),
             stderr=stderr,
             stdin_is_tty=True,
-            path_exists=lambda path: False,
             opener_factory=lambda proxy_url: self.fail("network should not be used"),
         )
 
@@ -1564,7 +1576,6 @@ class NotifyCliTests(unittest.TestCase):
             stdout=io.StringIO(),
             stderr=stderr,
             stdin_is_tty=True,
-            path_exists=lambda path: False,
             opener_factory=lambda proxy_url: self.fail("network should not be used"),
         )
 
@@ -1579,7 +1590,6 @@ class NotifyCliTests(unittest.TestCase):
             stdout=io.StringIO(),
             stderr=stderr,
             stdin_is_tty=True,
-            path_exists=lambda path: False,
             opener_factory=lambda proxy_url: self.fail("network should not be used"),
         )
 
@@ -1594,7 +1604,6 @@ class NotifyCliTests(unittest.TestCase):
             stdout=io.StringIO(),
             stderr=stderr,
             stdin_is_tty=True,
-            path_exists=lambda path: False,
             opener_factory=lambda proxy_url: self.fail("network should not be used"),
         )
 
@@ -1609,7 +1618,6 @@ class NotifyCliTests(unittest.TestCase):
             stdout=stdout,
             stderr=io.StringIO(),
             stdin_is_tty=True,
-            path_exists=lambda path: False,
             opener_factory=lambda proxy_url: self.fail("network should not be used"),
         )
 
@@ -1667,8 +1675,6 @@ class NotifyCliTests(unittest.TestCase):
                 stdout=stdout,
                 stderr=io.StringIO(),
                 stdin_is_tty=True,
-                path_exists=lambda path: True,
-                stat_fn=lambda path: type("DummyStat", (), {"st_size": 1024})(),
                 opener_factory=lambda proxy_url: opener,
             )
         finally:
@@ -1793,8 +1799,6 @@ class NotifyCliTests(unittest.TestCase):
                 stdout=stdout,
                 stderr=io.StringIO(),
                 stdin_is_tty=True,
-                path_exists=lambda path: True,
-                stat_fn=lambda path: type("DummyStat", (), {"st_size": 1024})(),
                 opener_factory=lambda proxy_url: opener,
             )
         finally:
@@ -1865,8 +1869,9 @@ class NotifyCliTests(unittest.TestCase):
         self.assertEqual(dummy_opener.request.data, b'{"chat_id":"999","rich_message":{"markdown":"hello"}}')
 
 
-class RichModeTests(unittest.TestCase):
+class RichModeTests(OfflineCase):
     def setUp(self):
+        super().setUp()
         self.module = notify_cli
         self.parser = self.module.build_parser()
 
@@ -1895,7 +1900,7 @@ class RichModeTests(unittest.TestCase):
         args = self.parse(["--disable-web-preview", "hello"])
         rich = self.module.build_payload("123", args, "hello", "markdown")
         plain = self.module.build_payload("123", args, "hello", "plain")
-        self.assertEqual(rich["link_preview_options"], {"is_disabled": True})
+        self.assertNotIn("link_preview_options", rich)
         self.assertEqual(plain["link_preview_options"], {"is_disabled": True})
         self.assertNotIn("disable_web_page_preview", rich)
         self.assertNotIn("disable_web_page_preview", plain)
@@ -2115,8 +2120,10 @@ class InstallerAndSkillTests(unittest.TestCase):
         self.repo_root = MODULE_DIR
 
     def run_script(self, script_name, extra_env=None):
-        env = os.environ.copy()
-        temp_home = tempfile.mkdtemp(prefix="notify-installer-home-")
+        env = {"PATH": os.environ["PATH"]}
+        tmp = tempfile.TemporaryDirectory(dir=MODULE_DIR, prefix="notify-installer-home-")
+        self.addCleanup(tmp.cleanup)
+        temp_home = tmp.name
         env["HOME"] = temp_home
         if extra_env:
             env.update(extra_env)
@@ -2295,7 +2302,9 @@ class MarkdownBlockCompilerTests(unittest.TestCase):
             one.write_bytes(b"x")
             two.write_bytes(b"y")
             article = f"Intro\n\n![cap]({one})\n\nMiddle\n\n![]({one})\n![]({two})\n"
-            blocks, uploads = notify_cli.split_markdown_into_rich_blocks(article)
+            with self.assertRaises(ValueError):
+                notify_cli.split_markdown_into_rich_blocks(article)
+            blocks, uploads = notify_cli.split_markdown_into_rich_blocks(article, declared=(str(one), str(two)))
             self.assertEqual([b["type"] for b in blocks],
                              ["paragraph", "photo", "paragraph", "collage"])
             self.assertEqual(blocks[1]["caption"], {"text": "cap"})
