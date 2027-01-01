@@ -67,6 +67,7 @@ class DeliveryTests(unittest.TestCase):
                 os.environ,
                 {
                     "HOME": d.name,
+                    "USERPROFILE": d.name,
                     "TELEGRAM_BOT_TOKEN": "fixture",
                     "TELEGRAM_CHAT_ID": "123",
                     "NOTIFY_INSTALL_CONFIG_DIR": str(self.directory),
@@ -119,7 +120,8 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(self.api.calls, [])
         self.api.answers.extend([{"id": 8, "is_bot": True}, {"id": 123, "type": "private"}])
         self.invoke(None, "--pair", code=2)
-        self.assertEqual((self.directory / "delivery.sqlite3").stat().st_mode & 0o777, 0o600)
+        if os.name != "nt":
+            self.assertEqual((self.directory / "delivery.sqlite3").stat().st_mode & 0o777, 0o600)
 
     def test_progress_edit_then_terminal_reply_and_stale_rejection(self):
         self.pair()
@@ -219,8 +221,12 @@ class DeliveryTests(unittest.TestCase):
     def test_bad_assets_dont_contact_bot(self):
         self.pair()
         Path("secret.pem").write_bytes(b"secret")
-        Path("shortcut").symlink_to("secret.pem")
-        Path("shortcut_dir").symlink_to(".", target_is_directory=True)
+        try:
+            Path("shortcut").symlink_to("secret.pem")
+            Path("shortcut_dir").symlink_to(".", target_is_directory=True)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:  # Windows without symlink privilege
+                raise
         Path("folder").mkdir()
         with open("big.png", "wb") as stream:
             stream.truncate(10 * MB + 1)
